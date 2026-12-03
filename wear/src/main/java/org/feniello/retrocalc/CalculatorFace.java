@@ -404,14 +404,46 @@ final class CalculatorFace extends Drawable {
                 text(canvas, first, w / 2, centerY, size, 0xFFD45346);
                 return;
             }
-            paint.setTextSize(size);
-            float firstW = paint.measureText(first);
-            float secondW = paint.measureText(second);
+            float firstW = shiftLegend(null, first, 0, 0, size, 0);
+            float secondW = shiftLegend(null, second, 0, 0, size, 0);
             float gap = w * (code >= 11 && code <= 13 ? 0.015f : 0.055f);
             float fit = Math.min(1, w * 0.88f / (firstW + secondW + gap));
             float left = (w - (firstW + secondW + gap) * fit) / 2;
-            text(canvas, first, left + firstW * fit / 2, centerY, size * fit, 0xFFDD7E49);
-            text(canvas, second, left + (firstW + gap + secondW / 2) * fit, centerY, size * fit, 0xFF56A8D6);
+            shiftLegend(canvas, first, left, centerY, size * fit, 0xFFDD7E49);
+            shiftLegend(canvas, second, left + (firstW + gap) * fit, centerY, size * fit, 0xFF56A8D6);
+        }
+
+        /** Measure or draw a shift legend, giving raised marks the same proportions. */
+        private float shiftLegend(Canvas canvas, String label, float left, float centerY, float size, int color) {
+            String base = label;
+            String raised = "";
+            String trailing = "";
+            if (label.equals("ˣ√y")) {
+                base = "";
+                raised = "x";
+                trailing = "√y";
+            } else if (label.equals("⁻¹")) {
+                base = "";
+                raised = "−1";
+            } else if (label.endsWith("ˣ")) {
+                base = label.substring(0, label.length() - 1);
+                raised = "x";
+            }
+            paint.setTextSize(size);
+            float baseWidth = paint.measureText(base);
+            float trailingWidth = paint.measureText(trailing);
+            if (canvas != null) {
+                text(canvas, base, left + baseWidth / 2, centerY, size, color);
+            }
+            float baseline = centerY - (paint.ascent() + paint.descent()) / 2;
+            paint.setTextSize(size * 0.78f);
+            float raisedWidth = paint.measureText(raised);
+            if (canvas != null) {
+                paint.setColor(color);
+                canvas.drawText(raised, left + baseWidth + raisedWidth / 2, baseline - size * 0.29f, paint);
+                text(canvas, trailing, left + baseWidth + raisedWidth + trailingWidth / 2, centerY, size, color);
+            }
+            return baseWidth + raisedWidth + trailingWidth;
         }
 
         private void text(Canvas canvas, String text, float x, float y, float size, int color) {

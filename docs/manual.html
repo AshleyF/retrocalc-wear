@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="The RetroRPN manual for Apple Watch, iPhone, and the web simulator.">
+  <title>RetroRPN Manual</title>
+  <link rel="icon" href="favicon-led.png" type="image/png">
+  <link rel="stylesheet" href="styles.css?v=compact-practice">
+  <link rel="stylesheet" href="manual.css?v=editor-walkthrough">
+</head>
+<body class="manual-page">
+  <main class="manual">
+    <header class="manual-header manual-hero">
+      <div class="manual-intro">
+        <div class="manual-title">
+          <img src="favicon-led.png" width="64" height="64" alt="">
+          <h1>RetroRPN Manual</h1>
+        </div>
+        <p class="manual-platforms">Version 2.0 · Apple Watch, iPhone, and web</p>
+        <p class="manual-deck">Learn the keys, try a calculation, and make the keypad your own.</p>
+        <div class="manual-hero-links">
+          <a class="manual-link browser-only" href="index.html">Open the simulator</a>
+          <a href="whats-new.html">What’s new</a>
+        </div>
+      </div>
+      <img class="manual-hero-shot" src="manual-images/classic.png"
+           width="422" height="514" alt="RetroRPN’s Classic keypad on Apple Watch Ultra 4">
+    </header>
+    <nav class="manual-contents" aria-label="Manual contents">
+      <a href="#start">Start here</a>
+      <a href="#keys">Keypads</a>
+      <a href="#display">Display and registers</a>
+      <a href="#macros">Macros and memory</a>
+      <a href="#statistics">Statistics</a>
+      <a href="#tvm">Finance</a>
+      <a href="#customize">Customize</a>
+    </nav>
+
+    <section id="start">
+      <h2>Start here</h2>
+      <p>In RPN, enter the numbers first. To add 12 and 5, press <kbd>1</kbd> <kbd>2</kbd> <kbd>ENTER</kbd> <kbd>5</kbd> <kbd>+</kbd>. The display shows <strong>17</strong>.</p>
+      <p>The display shows X. Open the stack to see X, Y, Z, and T. Subtract and divide use Y − X and Y ÷ X. To square a number, press <kbd>ENTER</kbd> <kbd>×</kbd>.</p>
+      <h3 id="exponent">Scientific notation</h3>
+      <p>For 45 × 10³, enter <kbd>4</kbd> <kbd>5</kbd>, hold <kbd>ENTER</kbd> until the exponent appears, then press <kbd>3</kbd> <kbd>ENTER</kbd>. Use <kbd>+/−</kbd> for a negative exponent. Holding <kbd>ENTER</kbd> again starts another exponent entry with a mantissa of 1.</p>
+    </section>
+
+    <section id="keys">
+      <h2>Keypads</h2>
+      <p>Swipe the keypad to switch pages. The dots show where you are. From Classic, swipe right for Conversions or left for Advanced and Financial.</p>
+      <div class="manual-keypad-gallery manual-keypad-overview">
+        <figure id="classic" class="manual-screenshot"><img src="manual-images/classic.png" width="422" height="514" loading="lazy" alt="Classic keypad with orange and blue legends"><figcaption><strong>Classic.</strong> Arithmetic, trig, logs, and memory.</figcaption></figure>
+        <figure class="manual-screenshot"><img src="manual-images/conversions.png" width="422" height="514" loading="lazy" alt="Conversions keypad with temperature, volume, tips, and currency"><figcaption><a href="#conversions">Conversions</a> · units, currency, and tips</figcaption></figure>
+        <figure class="manual-screenshot"><img src="manual-images/advanced.png" width="422" height="514" loading="lazy" alt="Advanced keypad with upper legends and the H key"><figcaption><a href="#advanced">Advanced</a> · upper legends and statistics</figcaption></figure>
+        <figure class="manual-screenshot"><img src="manual-images/financial.png" width="422" height="514" loading="lazy" alt="Financial keypad with TVM and investment functions"><figcaption><a href="#financial-keypad">Financial</a> · loans, savings, and investments</figcaption></figure>
+      </div>
+      <p><kbd class="g">G</kbd> selects the orange legend, <kbd class="f">F</kbd> the blue legend, and <kbd class="h">H</kbd> the upper legend. For example, <kbd class="f">F</kbd> <kbd>×</kbd> takes a square root. On Advanced, <kbd class="g">G</kbd> <kbd class="h">H</kbd> selects the orange part of an upper legend.</p>
+      <h3 id="shift-labels">See the active functions</h3>
+      <p>Turn on <strong>Dynamic labels</strong> in Settings to see each shift’s available actions on the key faces. A blank face has no action for the current shift.</p>
+      <div class="manual-keypad-gallery manual-pair">
+        <figure class="manual-screenshot"><img src="manual-images/shift-f.png" width="422" height="514" loading="lazy" alt="Shifted F actions moved onto the key faces"><figcaption><kbd class="f">F</kbd> shows the blue actions.</figcaption></figure>
+        <figure class="manual-screenshot"><img src="manual-images/shift-gh.png" width="422" height="514" loading="lazy" alt="Combined G and H actions on Advanced"><figcaption><kbd class="g">G</kbd> <kbd class="h">H</kbd> shows the combined actions.</figcaption></figure>
+      </div>
+      <h3 id="conversions">Conversions and tips</h3>
+      <p>Read the legend as the unit you want. Enter miles and choose <kbd class="g">km</kbd>. For a bill, <kbd class="g">Tip</kbd> leaves the bill in Y so you can add the tip with <kbd>+</kbd>. <kbd class="f">Tot</kbd> gives the total directly.</p>
+      <dl class="manual-definitions">
+        <dt>Conversion Pair…</dt><dd>Hold a key and choose two units once. The editor assigns both directions to that key’s <kbd class="g">G</kbd> and <kbd class="f">F</kbd> slots.</dd>
+        <dt>Conversion…</dt><dd>Open just the <kbd class="g">G</kbd> or <kbd class="f">F</kbd> slot and choose a source and destination. The other slot can do something else. An arrow shows the direction, such as <kbd class="g">in→ft</kbd>.</dd>
+      </dl>
+      <p>If you assign inches to feet on <kbd class="g">G</kbd> and feet to inches on <kbd class="f">F</kbd> of the same key, RetroRPN treats them as a pair. The legends become <kbd class="g">ft</kbd> <kbd class="f">in</kbd>. Each label tells you the unit you’ll get.</p>
+      <p>Hold a tip key to change its percentage.</p>
+      <h4 id="currency-rates">Currency rates</h4>
+      <p>Automatic rates come from Frankfurter. The editor shows the quote date. RetroRPN refreshes stale rates for recently used pairs while the app is open. If a quote is missing or more than 24 hours old when you convert, it looks up a fresh rate first. Use <strong>Custom rate</strong> to enter a fixed rate or <strong>Use automatic rate</strong> to switch back.</p>
+      <h3 id="advanced">Advanced functions</h3>
+      <p>Upper legends include general roots, arbitrary-base logs, hyperbolic trig, factorial, and coordinate conversions. For polar coordinates, enter y, press <kbd>ENTER</kbd>, enter x, then press <kbd class="h">H</kbd> <kbd>8</kbd> for <kbd class="h">→P</kbd>. Use <kbd class="h">→R</kbd> to convert back.</p>
+      <p id="fix">For two decimal places, press <kbd class="f">F</kbd> <kbd class="h">H</kbd> <kbd>2</kbd>. Use <kbd>.</kbd> after <kbd class="f">FIX</kbd> to return to automatic display. FIX changes rounding on the display while keeping the full value.</p>
+    </section>
+
+    <section id="display">
+      <h2>Display and registers</h2>
+      <p id="undo-redo">Swipe <strong>left on the display</strong> to undo, or <strong>right</strong> to redo. The crown does the same. Tap and release the display to see the registers.</p>
+      <div class="manual-keypad-gallery manual-pair">
+        <figure id="stack" class="manual-screenshot"><img src="manual-images/stack-main.png" width="422" height="514" loading="lazy" alt="Expanded display with Main, Stats, TVM, and ST star tabs"><figcaption><strong>Main</strong> shows the stack and ST. Tap the stack labels to reverse the order.</figcaption></figure>
+        <figure class="manual-screenshot"><img src="manual-images/stack-storage.png" width="422" height="514" loading="lazy" alt="Numbered registers with scroll arrows"><figcaption><strong>ST*</strong> shows numbered memory. Scroll with a finger, the arrows, or the crown.</figcaption></figure>
+      </div>
+      <p>Tap the gear to open Settings. Choose LED or LCD, contrast, degrees or radians, handedness, stack order, and Dynamic labels.</p>
+      <details id="contrast">
+        <summary>Compare contrast settings</summary>
+        <p>Low shows more inactive segments and glow. Med is the default. High hides inactive segments and glow and makes the keypad colors more vivid.</p>
+        <div class="manual-contrast-gallery">
+          <h4>LED</h4>
+          <figure class="manual-screenshot"><img src="manual-images/contrast-led-low.png" width="422" height="514" loading="lazy" alt="LED on Low contrast"><figcaption>Low</figcaption></figure>
+          <figure class="manual-screenshot"><img src="manual-images/contrast-led-medium.png" width="422" height="514" loading="lazy" alt="LED on Medium contrast"><figcaption>Med</figcaption></figure>
+          <figure class="manual-screenshot"><img src="manual-images/contrast-led-high.png" width="422" height="514" loading="lazy" alt="LED on High contrast"><figcaption>High</figcaption></figure>
+          <h4>LCD</h4>
+          <figure class="manual-screenshot"><img src="manual-images/contrast-lcd-low.png" width="422" height="514" loading="lazy" alt="LCD on Low contrast"><figcaption>Low</figcaption></figure>
+          <figure class="manual-screenshot"><img src="manual-images/contrast-lcd-medium.png" width="422" height="514" loading="lazy" alt="LCD on Medium contrast"><figcaption>Med</figcaption></figure>
+          <figure class="manual-screenshot"><img src="manual-images/contrast-lcd-high.png" width="422" height="514" loading="lazy" alt="LCD on High contrast"><figcaption>High</figcaption></figure>
+        </div>
+      </details>
+      <p>For quick access on Apple Watch, add the RetroRPN complication to your watch face.</p>
+    </section>
+
+    <section id="macros">
+      <h2>Macros and memory</h2>
+      <figure class="manual-screenshot manual-key-strip"><div class="manual-key-strip-crop"><img src="manual-images/classic.png" width="422" height="514" loading="lazy" alt="Red macro letters along the top row on Apple Watch"></div><figcaption>The red letters mark macro slots.</figcaption></figure>
+      <dl class="manual-definitions">
+        <dt>Record</dt><dd><kbd class="f">F</kbd> + a <kbd class="macro">letter</kbd>. Enter the keys you want to save.</dd>
+        <dt>Stop</dt><dd><kbd class="g">G</kbd> <kbd class="f">F</kbd>.</dd>
+        <dt>Play</dt><dd><kbd class="g">G</kbd> + the <kbd class="macro">letter</kbd>.</dd>
+        <dt>Repeat</dt><dd>Enter a count, then <kbd class="f">F</kbd> <kbd class="g">G</kbd> + the <kbd class="macro">letter</kbd>. Use ∞ to run until you press a key.</dd>
+      </dl>
+      <p>A recording can span keypads. Hold an editable key to assign any macro letter.</p>
+      <h3 id="memory">Store and recall</h3>
+      <p><kbd class="g">G</kbd> <kbd>+</kbd> stores X in ST. <kbd class="f">F</kbd> <kbd>+</kbd> recalls it. To use a numbered register, hold <kbd>+</kbd> after the shift and then enter a digit from 0 to 9. The gray dot marks the hold shortcut.</p>
+    </section>
+
+    <section id="statistics">
+      <h2>Statistics</h2>
+      <div class="manual-illustrated">
+        <div>
+          <p>On Advanced, clear old samples with <kbd class="h">H</kbd> <kbd>ENTER</kbd>. For paired data, enter y, press <kbd>ENTER</kbd>, then enter x. For an X-only mean or standard deviation, enter x directly.</p>
+          <p>Press <kbd class="g">G</kbd> <kbd class="h">H</kbd> before one of these keys:</p>
+          <dl class="manual-definitions">
+            <dt><kbd>÷</kbd> Σ+</dt><dd>Add a sample.</dd>
+            <dt><kbd>7</kbd> Σ−</dt><dd>Remove the pair you reentered.</dd>
+            <dt><kbd>8</kbd> x̄</dt><dd>Mean of x in X and mean of y in Y.</dd>
+            <dt><kbd>×</kbd> s</dt><dd>Sample standard deviation in X and Y.</dd>
+            <dt><kbd>9</kbd> ŷ</dt><dd>Enter a new x first. The predicted y goes in X and correlation in Y.</dd>
+            <dt><kbd>4</kbd> LIN</dt><dd>Linear regression. Intercept in X and slope in Y.</dd>
+          </dl>
+        </div>
+        <figure class="manual-screenshot"><img src="manual-images/stack-stats.png" width="422" height="514" loading="lazy" alt="Expanded Stats tab with count and X, Y, and XY accumulators"><figcaption>Stats shows the sample count and both sets of sums.</figcaption></figure>
+      </div>
+      <p>Try <strong>Paired data and ŷ prediction</strong> in Practice to predict a taxi fare from the distance.</p>
+    </section>
+
+    <section id="tvm">
+      <h2>Finance</h2>
+      <h3 id="financial-keypad">Solve for a savings balance or payment</h3>
+      <div class="manual-illustrated">
+        <div>
+          <p>On Financial, press <kbd class="f">F</kbd> <kbd>4</kbd> to clear TVM and set payments to the end of each period.</p>
+          <p>Enter each known value, then press <kbd class="g">G</kbd> and its key to store it. Press <kbd class="f">F</kbd> and the matching key to solve for the unknown.</p>
+          <p class="manual-tvm-keys"><span><kbd>÷</kbd> N</span> <span><kbd>7</kbd> i%</span> <span><kbd>8</kbd> PV</span> <span><kbd>9</kbd> PMT</span> <span><kbd>×</kbd> FV</span></p>
+          <p>Use interest per period. Deposits and payments are negative when money leaves your pocket. For a walkthrough, play <strong>Future value of regular savings</strong>.</p>
+        </div>
+        <figure class="manual-screenshot"><img src="manual-images/stack-tvm.png" width="422" height="514" loading="lazy" alt="TVM tab with periods, interest, present value, payment, and future value"><figcaption>Stored and solved values appear in the TVM tab.</figcaption></figure>
+      </div>
+      <details id="optional-functions">
+        <summary id="financial-reference">Financial reference</summary>
+        <dl class="manual-definitions">
+          <dt>AMORT</dt><dd>Set positive loan PV and negative PMT. Enter periods in X. Returns balance in X, principal in Y, and interest in Z.</dd>
+          <dt>SL, SYD, DB</dt><dd>Enter cost, salvage, life, and year. Returns depreciation in X and remaining depreciable value in Y. For DB, store 200 in i% for double declining balance.</dd>
+          <dt>CF+, CF×n</dt><dd>Enter the initial flow first, then each later flow in order. For repeated flows, enter the amount in Y and the count in X.</dd>
+          <dt>NPV, IRR</dt><dd>For NPV, enter the discount rate per period. IRR finds the rate at which NPV is zero.</dd>
+          <dt>PR, YTM</dt><dd>Enter settlement and maturity dates as YYYYMMDD. Store annual coupon in PMT. For price, store annual yield in i%. For yield, store clean price in PV.</dd>
+          <dt>INT</dt><dd>Simple interest uses N, i%, and PV.</dd>
+        </dl>
+      </details>
+    </section>
+
+    <section id="customize">
+      <h2>Customize</h2>
+      <p>Hold the key you want to change. On a key with a hold shortcut, such as <kbd>ENTER</kbd>, keep holding after the shortcut appears. RetroRPN rolls back the shortcut and opens the editor.</p>
+      <div class="manual-keypad-gallery manual-editor-pair">
+        <figure class="manual-screenshot"><img src="manual-images/key-editor-watch.png" width="422" height="514" loading="lazy" alt="The native key editor menu on Apple Watch Ultra 4"><figcaption><strong>Apple Watch.</strong> Scroll for more actions.</figcaption></figure>
+        <figure class="manual-screenshot"><img src="manual-images/key-editor.png" width="832" height="1294" loading="lazy" alt="The full key editor menu in the web simulator"><figcaption><strong>Web simulator.</strong> The same actions at a glance.</figcaption></figure>
+      </div>
+
+      <h3>Find out what a key does</h3>
+      <div class="manual-illustrated">
+        <p>On Financial, hold <kbd>3</kbd> and tap <strong>?</strong>. Help explains <kbd class="g">PR</kbd> for bond price and <kbd class="f">YTM</kbd> for yield to maturity. Use Back to return to the editor.</p>
+        <figure class="manual-screenshot"><img src="manual-images/editor-help.png" width="422" height="514" loading="lazy" alt="Apple Watch key help showing how to calculate yield to maturity"></figure>
+      </div>
+
+      <h3>Change or swap actions</h3>
+      <div class="manual-illustrated">
+        <div>
+          <p>Choose <strong>Tap</strong> for the action on the key face, or select <kbd class="g">G</kbd>, <kbd class="f">F</kbd>, <kbd class="h">H</kbd>, or <kbd class="g">GH</kbd>. The editor shows slots for the shifts present on this keypad. <kbd class="g">GH</kbd> needs both <kbd class="g">G</kbd> and <kbd class="h">H</kbd>.</p>
+          <p>Pick a category, then a function. The choice saves immediately. <strong>None</strong> clears the slot.</p>
+          <p><strong>Swap F and G</strong> exchanges that key’s blue and orange actions. <strong>Swap H and GH</strong> exchanges its upper actions. The physical keys stay in place.</p>
+        </div>
+        <figure class="manual-screenshot"><img src="manual-images/editor-slot.png" width="422" height="514" loading="lazy" alt="Financial function choices in the Apple Watch key editor"></figure>
+      </div>
+
+      <h3>Give a key a hold shortcut</h3>
+      <div class="manual-hold-example">
+        <div>
+          <p>Choose <strong>Hold</strong> to run an action when you keep the key pressed without a shift. For example, choose <strong>Powers &amp; Roots</strong>, then <strong>Cube root</strong> to put that shortcut on a key. The original action still runs on a tap.</p>
+          <p>The small gray legend marks the shortcut. Release after it runs to keep the result, or keep holding to edit the key. The dot on <kbd>+</kbd> marks the shifted holds for numbered <a href="#memory">Store and Recall</a>.</p>
+        </div>
+        <figure class="manual-screenshot manual-hold-shot">
+          <div class="manual-hold-crop"><img src="manual-images/classic.png" width="422" height="514" loading="lazy" alt="Classic ENTER key with a small gray EEX legend beside it"></div>
+          <figcaption><kbd>EEX</kbd> marks the hold on <kbd>ENTER</kbd>.</figcaption>
+        </figure>
+      </div>
+
+      <h3>Choose one direction or both</h3>
+      <p><strong>Conversion Pair…</strong> assigns both directions to <kbd class="g">G</kbd> and <kbd class="f">F</kbd>. Choose Length, Feet, then Inches. Use <strong>Swap</strong> in the pair editor to reverse which shift gives which unit. To change just one slot, open it and choose <strong>Conversion…</strong>. Matching opposite directions on the same key combine into one pair. See <a href="#conversions">conversion legends</a> and <a href="#currency-rates">automatic currency rates</a>.</p>
+
+      <h3>Manage or restore keypads</h3>
+      <p>Open <strong>Keypad…</strong> to add or remove shift keys. <strong>Add Keypad…</strong> offers a blank layout or an available factory keypad. <strong>Delete Keypad</strong> removes the current page. Keep at least one.</p>
+      <p><strong>Restore…</strong> resets this key, this keypad, or every keypad after confirmation. Restoring all keypads also removes custom pages. Your stack, registers, macros, and settings stay.</p>
+      <div class="manual-keypad-gallery manual-editor-pair">
+        <figure class="manual-screenshot"><img src="manual-images/editor-keypads.png" width="422" height="514" loading="lazy" alt="Apple Watch Keypad menu with shift controls"><figcaption><strong>Keypad…</strong> Scroll below the shifts to add or delete a page.</figcaption></figure>
+        <figure class="manual-screenshot"><img src="manual-images/editor-restore.png" width="422" height="514" loading="lazy" alt="Apple Watch Restore menu with key, keypad, and all-keypad choices"><figcaption><strong>Restore…</strong> Choose how much to reset.</figcaption></figure>
+      </div>
+
+      <details id="function-library">
+        <summary>Browse all assignable functions</summary>
+        <div id="function-catalog" class="function-catalog"></div>
+        <noscript><p>Enable JavaScript to view the function catalog.</p></noscript>
+      </details>
+    </section>
+  </main>
+  <script src="keypad-layouts.js?v=financial-percent"></script>
+  <script src="manual-functions.js?v=illustrated-guide"></script>
+</body>
+</html>

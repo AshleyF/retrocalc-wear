@@ -20,10 +20,11 @@ public struct LCDCell: Equatable {
 }
 
 public struct LCDReadout: Equatable {
+    public static let cellCount = 8
     public var cells: [LCDCell]
 
     public init() {
-        cells = Array(repeating: .empty, count: 7)
+        cells = Array(repeating: .empty, count: Self.cellCount)
     }
 
     /// Right-aligned text with a decimal point attached to the digit it follows.
@@ -43,44 +44,65 @@ public struct LCDReadout: Equatable {
     }
 }
 
+public enum CalculatorWords {
+    private static let words: Set<String> = [
+        "BOOB", "BOOBS", "BOOBIES", "BOOBLESS", "BIGBOOB", "BIGBOOBS",
+        "HELL", "BELL", "HELLBELL", "HELLSBELL", "HELLSBELLS",
+    ]
+    private static let upsideDown: [Character: Character] = [
+        "0": "O", "1": "I", "2": "Z", "3": "E", "4": "H", "5": "S", "6": "G", "7": "L", "8": "B", "9": "G",
+    ]
+
+    /// The upside-down calculator word spelled by a readout, ignoring the sign and a fixed-decimal tail.
+    public static func spelled(by text: String) -> String? {
+        if text.contains(where: \.isLetter) { return nil }
+        var digits = ""
+        var sawDot = false
+        for character in text {
+            if character.isNumber { digits.append(character) }
+            else if character == "." || character == "," { sawDot = true }
+            else if character != " " && character != "-" && character != "+" { return nil }
+        }
+        if sawDot {
+            while digits.count > 1 && digits.last == "0" { digits.removeLast() }
+        }
+        guard !digits.isEmpty else { return nil }
+        let word = String(digits.reversed().map { upsideDown[$0] ?? "?" })
+        return words.contains(word) ? word : nil
+    }
+
+    public static func spelled(by readout: LCDReadout) -> String? {
+        spelled(by: readout.debugText)
+    }
+}
+
 public enum LCDRenderer {
     /// Port of `renderValue` from the Wear activity. `text` is the entry string
     /// for X, or `displayValue` for the other stack registers.
-    public static func render(value: Double, text: String) -> LCDReadout {
+    public static func render(value: Double, text: String, allowScientificFallback: Bool = true) -> LCDReadout {
         var line = LCDReadout()
-        if text == "Infinity" {
-            line.cells[2].glyph = .digit("1")
-            line.cells[3].glyph = .letter("n")
-            line.cells[4].glyph = .letter("f")
-            line.cells[5].glyph = .letter("i")
-            line.cells[6].glyph = .letter("n")
-            return line
+        let rightmost = LCDReadout.cellCount - 1
+        let message: String
+        switch text {
+        case "Infinity": message = "1nfin"
+        case "-Infinity": message = "-1nfin"
+        case "NaN": message = "error"
+        default: message = ""
         }
-        if text == "-Infinity" {
-            line.cells[1].glyph = .minus
-            line.cells[2].glyph = .digit("1")
-            line.cells[3].glyph = .letter("n")
-            line.cells[4].glyph = .letter("f")
-            line.cells[5].glyph = .letter("i")
-            line.cells[6].glyph = .letter("n")
-            return line
-        }
-        if text == "NaN" {
-            line.cells[2].glyph = .letter("e")
-            line.cells[3].glyph = .letter("r")
-            line.cells[4].glyph = .letter("r")
-            line.cells[5].glyph = .letter("o")
-            line.cells[6].glyph = .letter("r")
+        if !message.isEmpty {
+            for (offset, character) in message.reversed().enumerated() {
+                line.cells[rightmost - offset].glyph = glyph(for: character)
+            }
             return line
         }
 
         var parts = text.split(separator: "E", omittingEmptySubsequences: false).map(String.init)
         var exponentLength = 0
-        var index = 6
+        var index = rightmost
         if parts.count > 1 {
             exponentLength = measuredExponent(parts[1])
             index -= exponentLength
-        } else if needsScientific(value) {
+        } else if allowScientificFallback && needsScientific(value) {
             let scientific = DoubleFormat.decimalFormatScientific(value)
             parts = scientific.split(separator: "E", omittingEmptySubsequences: false).map(String.init)
             if parts.count > 1 {
@@ -90,7 +112,7 @@ public enum LCDRenderer {
         }
 
         var mantissa = parts[0]
-        let maxLength = (mantissa.contains(".") ? 8 : 7) - exponentLength
+        let maxLength = (LCDReadout.cellCount + (mantissa.contains(".") ? 1 : 0)) - exponentLength
         if mantissa.count > maxLength {
             // The cut lands in the extra digits of a binary fraction, which
             // shows up as trailing zeros, like 66.6000 for 37 × 1.8.
@@ -108,7 +130,7 @@ public enum LCDRenderer {
         }
 
         if parts.count > 1 {
-            var exponentIndex = 6
+            var exponentIndex = rightmost
             var negative = false
             for character in parts[1].reversed() {
                 if character == "-" { negative = true }
@@ -138,10 +160,10 @@ public enum LCDRenderer {
     }
 
     private static func needsScientific(_ value: Double) -> Bool {
-        value > 9_999_999
-            || value < -999_999
-            || (value > 0 && value < 0.000_001)
-            || (value < 0 && value > -0.000_01)
+        value >= 100_000_000
+            || value <= -10_000_000
+            || (value > 0 && value < 0.000_000_1)
+            || (value < 0 && value > -0.000_001)
     }
 
     private static func measuredExponent(_ exponent: String) -> Int {

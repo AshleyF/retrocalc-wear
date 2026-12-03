@@ -76,3 +76,15 @@ h2 { font-size: 1.2rem; margin: 0; }
 .action:hover { background: #4a2522; }
 .updated { font-size: .9rem; margin: 1.5rem 0 0; }
 .site-footer { border-top: 1px solid #ffffff24; font-size: .9rem; }
+
+.support-guide {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 15rem);
+  gap: 1.25rem;
+  align-items: start;
+}
+.support-guide img { width: 100%; height: auto; border-radius: .8rem; }
+@media (max-width: 620px) {
+  .support-guide { grid-template-columns: minmax(0, 1fr); }
+  .support-guide img { width: min(100%, 14rem); justify-self: center; }
+}

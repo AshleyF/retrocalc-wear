@@ -1,67 +1,280 @@
+import CoreMotion
 import ObjectiveC
 import RetroRPNEngine
 import SwiftUI
+import UIKit
 import WatchKit
 
 struct CalculatorView: View {
-    @StateObject private var calc = RPNCalculator()
+    // The LCD observes every value. The surrounding controls only observe
+    // changes that affect the keypad or the expanded register view.
+    @State private var calc = RPNCalculator()
+    @State private var screen = CalculatorScreenState(RPNCalculator.Model())
+    @StateObject private var audience = WristAudience()
     @State private var restored = false
     @State private var crownValue = 0.0
     @State private var flashedCode: Int?
     @State private var flashToken = 0
-    @State private var keyPressCount = 0
+    @State private var keyFeedback = KeyFeedback()
+    @State private var hArmed = false
+    @State private var hWithG = false
+    @StoredDefault("retrorpn.stopwatchUnlocked") private var stopwatchUnlocked = false
+    @State private var stopwatchRunning = false
+    @State private var stopwatchClock = StopwatchClock()
+    @GestureState private var touchingStopwatchStop = false
     @State private var showsPortrait = false
+    @State private var showsOutpost = false
+    @State private var outpostPrepared = false
     @State private var showsSettings = false
+    private enum RegisterTab: String, CaseIterable {
+        case stack = "Main"
+        case statistics = "Stats"
+        case financial = "TVM"
+        case storage = "ST*"
+    }
+    @State private var registerTab = RegisterTab.stack
+    @State private var storageRow: Int?
+    private struct AssignmentSlot: Identifiable {
+        let page: KeypadMode
+        let code: Int
+        var id: String { KeypadDefinitions.key(page, code) }
+    }
+    @State private var editingAssignment: AssignmentSlot?
+    /// Set only when launched with RETRORPN_SHOT=key-help, so the editor opens on help.
+    @State private var screenshotOpensHelp = false
+    @StoredDefault("retrorpn.keyAssignments") private var assignmentData = Data()
+    @StoredDefault("retrorpn.multiplyG") private var oldMultiplyG = 110
+    @StoredDefault("retrorpn.multiplyF") private var oldMultiplyF = 45
+    @StoredDefault("retrorpn.multiplyH") private var oldMultiplyH = 72
+
+    private var keyAssignments: [String: KeyAssignments] {
+        if var saved = try? JSONDecoder().decode([String: KeyAssignments].self, from: assignmentData) {
+            saved.removeValue(forKey: KeypadDefinitions.key(.advanced, Keypad.h.code))
+            for key in Array(saved.keys) where key.hasPrefix(KeypadMode.advanced.rawValue + ".") {
+                if let previous = saved[key]?.removeValue(forKey: "FH") {
+                    saved[key]?["GH"] = previous
+                }
+            }
+            // The old multiply-key record stored G, F, and H only. It was hiding the factory GH.
+            let multiply = KeypadDefinitions.key(.advanced, 5)
+            if let assigned = saved[multiply], Self.isLegacyMultiplyOverride(assigned) {
+                saved.removeValue(forKey: multiply)
+            }
+            return saved
+        }
+        let previous = ["G": oldMultiplyG, "F": oldMultiplyF, "H": oldMultiplyH]
+        if Self.isLegacyMultiplyOverride(previous) { return [:] }
+        var migrated = previous
+        if let standardDeviation = KeypadDefinitions.defaults(.advanced, 5)["GH"] {
+            migrated["GH"] = standardDeviation
+        }
+        return [KeypadDefinitions.key(.advanced, 5): migrated]
+    }
+
+    /// G, F, and H still at the factory values, with no GH. That is the pre-GH multiply record, not a chosen layout.
+    private static func isLegacyMultiplyOverride(_ assigned: KeyAssignments) -> Bool {
+        let factory = KeypadDefinitions.defaults(.advanced, 5)
+        return assigned["G"] == factory["G"] && assigned["F"] == factory["F"] && assigned["H"] == factory["H"]
+            && assigned["GH"] == nil && assigned["Tap"] == nil && assigned["Macro"] == nil && assigned["Hold"] == nil
+            && assigned.keys.allSatisfy { ["G", "F", "H"].contains($0) }
+    }
+
+    private struct CurrencyRefresh {
+        let choice: ConversionChoice
+        let task: Task<ConversionChoice?, Never>
+    }
+    @State private var pendingCurrencyRefreshes: [Int: CurrencyRefresh] = [:]
+    @State private var currencyOperation = UUID()
+    @State private var currencyStatus: String?
+    @State private var fetchingCurrency = false
+    @State private var currencyRetryAfter: [Int: Date] = [:]
+    @StoredDefault("retrorpn.currencyWarmup") private var didWarmDefaultCurrencies = false
+    @StoredDefault("retrorpn.conversionKeys") private var conversionData = Data()
+    private var conversions: [Int: ConversionChoice] {
+        (try? JSONDecoder().decode([Int: ConversionChoice].self, from: conversionData)) ?? [:]
+    }
     @State private var stackXOnTop = StackOrder.xOnTop
-    @AppStorage("retrorpn.usesLed") private var usesLed = true
-    @AppStorage("retrorpn.leftHanded") private var leftHanded = false
+    @State private var faceActions = FaceActions()
+    @State private var fullscreenEdge = FullscreenEdge()
+    @StoredDefault("retrorpn.angleUnit") private var savedAngleUnit = ""
+    @StoredDefault("retrorpn.usesLed") private var usesLed = true
+    @StoredDefault("retrorpn.contrast") private var savedContrast = DisplayContrast.medium.rawValue
+
+    private var contrast: DisplayContrast { DisplayContrast(rawValue: savedContrast) ?? .medium }
+    @StoredDefault("retrorpn.keypadPages") private var keypadPagesData = Data()
+
+    private var keypadPages: [KeypadPage] {
+        guard let pages = try? JSONDecoder().decode([KeypadPage].self, from: keypadPagesData), !pages.isEmpty else {
+            return KeypadPage.defaults
+        }
+        return pages
+    }
+
+    private func updateKeypadPages(_ pages: [KeypadPage], select mode: KeypadMode) {
+        if let data = try? JSONEncoder().encode(pages) { keypadPagesData = data }
+        keypadMode = mode
+        hArmed = false
+        hWithG = false
+        calc.resetKeypadShifts()
+    }
+
+    @StoredDefault("retrorpn.keypadMode") private var keypadMode: KeypadMode = .classic
+
+    private var angleUnit: RPNCalculator.AngleUnit {
+        RPNCalculator.AngleUnit(rawValue: savedAngleUnit)
+            ?? (savedAngleUnit.isEmpty && UserDefaults.standard.bool(forKey: "retrorpn.usesDegrees") ? .degrees : .radians)
+    }
+
+    @StoredDefault("retrorpn.leftHanded") private var leftHanded = false
+    @StoredDefault("retrorpn.shiftLabels") private var shiftLabels = false
     @FocusState private var crownFocused: Bool
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
+        let _ = bindFaceActions()
         GeometryReader { geo in
             let layout = FaceLayout.measure(geo.size)
             ZStack {
                 VStack(spacing: 0) {
-                    Color.clear.frame(height: layout.topPad)
-                    if calc.model.fullscreen {
-                        fullscreenFace(width: layout.keypadSize.width, height: layout.stackHeight)
-                            .frame(width: layout.keypadSize.width, height: layout.stackHeight)
-                        Color.clear.frame(height: layout.bottomPad)
-                    } else {
-                        VStack(spacing: layout.gap) {
-                            stackButton
-                                .frame(width: layout.keypadSize.width, height: layout.displayHeight)
-                            KeypadView(
-                                flashedCode: flashedCode,
-                                xOnTop: stackXOnTop,
-                                leftHanded: leftHanded,
-                                screenSize: geo.size,
-                                onEnterDown: { keyPressCount &+= 1 }
-                            ) { code in
-                                pressKey(code)
-                            }
-                            .frame(width: layout.keypadSize.width, height: layout.keypadSize.height)
+                    // The keypad stays built while the stack is open. Tearing it
+                    // down and laying it out again was the collapse delay.
+                    Host(revision: keypadRevision(layout: layout, screenSize: geo.size)) {
+                            AnyView(VStack(spacing: 0) {
+                                stackButton(layout)
+                                    .frame(width: geo.size.width, height: layout.topPad + layout.displayHeight + layout.gap)
+                                KeypadView(
+                                    flashedCode: flashedCode,
+                                    xOnTop: stackXOnTop,
+                                    leftHanded: leftHanded,
+                                    mode: $keypadMode, pages: keypadPages,
+                                    usesLed: usesLed,
+                                    hArmed: $hArmed,
+                                    hWithG: $hWithG,
+                                    fShift: screen.fMode,
+                                    gShift: screen.gMode,
+                                    shiftLabels: shiftLabels,
+                                    awaitingFixDigit: screen.awaitingFixDigit,
+                                    awaitingRegisterSelection: screen.awaitingRegisterSelection,
+                                    selectingTVMRegister: screen.selectingTVMRegister,
+                                    recording: screen.recMode,
+                                    screenSize: geo.size,
+                                    keypadWidth: layout.keypadSize.width,
+                                    bottomPad: layout.bottomPad,
+                                    conversions: conversions,
+                                    assignments: keyAssignments,
+                                    displayContrast: contrast,
+                                    onEditAssignment: { faceActions.editAssignment($0, $1) },
+                                    onApplyConversion: { faceActions.applyConversion($0, $1) },
+                                    onEnterDown: { faceActions.enterDown() },
+                                    onBeginHoldPreview: { faceActions.beginHold() },
+                                    onFinishHoldPreview: { faceActions.finishHold($0) }
+                                ) { code in
+                                    faceActions.pressKey(code)
+                                }
+                                .equatable()
+                                .environment(\.keypadContrast, contrast)
+                                .frame(width: geo.size.width, height: layout.keypadSize.height + layout.bottomPad)
+                            })
                         }
-                        Color.clear.frame(height: layout.bottomPad)
-                    }
+                        .equatable()
+                        .modifier(FullscreenFade(calc: calc, visibleWhenFull: false))
+                        .overlay(alignment: .top) {
+                            let top = showsSettings ? 0 : layout.topPad
+                            let height = showsSettings ? geo.size.height : layout.stackHeight
+                            // Built once and only shown. Creating these five rows
+                            // on the tap was the expand delay, and destroying them
+                            // was the collapse delay.
+                            Host(revision: stackFaceRevision) {
+                                AnyView(fullscreenFace(width: layout.keypadSize.width, height: height))
+                            }
+                            .equatable()
+                            .frame(width: layout.keypadSize.width, height: height)
+                            .background(usesLed ? Theme.led : Theme.lcd)
+                            .padding(.top, top)
+                            .modifier(FullscreenFade(calc: calc, visibleWhenFull: true))
+                        }
                 }
                 .frame(width: geo.size.width, height: geo.size.height)
+                .task(id: PortraitRaster.cacheKey(
+                    size: CGSize(width: layout.keypadSize.width - 4, height: layout.stackHeight - 4),
+                    scale: displayScale, usesLed: usesLed
+                )) {
+                    let size = CGSize(width: layout.keypadSize.width - 4, height: layout.stackHeight - 4)
+                    let scale = displayScale
+                    let led = usesLed
+                    await Task.detached(priority: .utility) {
+                        PortraitRaster.prepare(size: size, scale: scale, usesLed: led)
+                    }.value
+                }
             }
         }
+        .overlay { stopwatchStopLayer }
         .coordinateSpace(name: "watchFace")
         // Draw to the screen edges. The safe area on a real watch is a small
         // rectangle, which is what left the face floating in the middle.
         .ignoresSafeArea()
         .background {
-            (calc.model.fullscreen ? (usesLed ? Theme.led : Theme.lcd) : Theme.background)
-                .ignoresSafeArea()
+            FaceBackground(calc: calc, usesLed: usesLed)
         }
-        .scrollDisabled(true)
-        .sensoryFeedback(.impact(weight: .heavy), trigger: keyPressCount)
+        .overlay {
+            if let currencyStatus {
+                HStack(spacing: 5) {
+                    if fetchingCurrency { ProgressView().controlSize(.mini) }
+                    Text(currencyStatus).font(.caption2)
+                }
+                .padding(7)
+                .background(.black, in: RoundedRectangle(cornerRadius: 7))
+                .foregroundStyle(.white)
+                .allowsHitTesting(false)
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .onChange(of: keypadMode) { _, mode in
+            cancelCurrencyOperation()
+            if let page = keypadPages.first(where: { $0.mode == mode }),
+               (!page.hasG && calc.model.fMode) || (!page.hasF && calc.model.gMode) {
+                calc.resetKeypadShifts()
+            }
+        }
+        .background { KeyFeedbackView(feedback: keyFeedback) }
+        .onReceive(calc.$model) { model in
+            let next = CalculatorScreenState(model)
+            if screen != next { screen = next }
+            guard fullscreenEdge.shown != model.fullscreen else { return }
+            fullscreenEdge.shown = model.fullscreen
+            let isFull = model.fullscreen
+            CalculatorStore.saveStackVisibility(isFull)
+            cancelCurrencyOperation()
+            if hArmed { hArmed = false }
+            if hWithG { hWithG = false }
+            if !isFull {
+                if showsPortrait { showsPortrait = false }
+                if showsOutpost { showsOutpost = false }
+                if outpostPrepared { outpostPrepared = false }
+                if showsSettings { showsSettings = false }
+                if registerTab != .stack { registerTab = .stack }
+            }
+        }
         // The crown turns this view. One detent is one keystroke. Up redoes.
         // Low sensitivity is the coarsest step the system offers, and the
         // click is played on that same step, so the tick and the undo stay together.
+        .sheet(item: $editingAssignment) { slot in
+            let defaults = KeypadDefinitions.editorDefaults(slot.page, slot.code)
+            let page = keypadPages.first { $0.mode == slot.page } ?? KeypadPage(mode: slot.page)
+            let slots = [4, 9, Keypad.h.code].contains(slot.code) ? [] : page.slots
+            KeyAssignmentEditor(title: Keypad.title(for: slot.code), slots: slots, keyCode: slot.code,
+                                keypadUnits: KeypadDefinitions.keypadConversionUnits(page, assignments: keyAssignments, conversions: conversions),
+                                xOnTop: stackXOnTop, initial: keyAssignments[slot.id] ?? defaults,
+                                conversions: conversions, page: page, canDeletePage: keypadPages.count > 1,
+                                existingKeypads: Set(keypadPages.map(\.mode)),
+                                opensOnHelp: screenshotOpensHelp,
+                                onPageAction: { updateKeypadPage($0, current: page) }, onRestore: { restoreAssignments($0, for: slot) }) { draft, pending in
+                var updated = keyAssignments
+                updated[slot.id] = draft == defaults ? nil : draft
+                saveAssignments(updated, conversions: conversions.merging(pending) { _, choice in choice })
+            }
+        }
         .focusable()
         .focused($crownFocused)
         .focusEffectDisabled()
@@ -76,129 +289,364 @@ struct CalculatorView: View {
         )
         .onChange(of: crownValue) { previous, current in
             let steps = Int(current.rounded()) - Int(previous.rounded())
-            guard steps != 0, abs(steps) < 8 else { return }
+            // A finger still down may roll its tap back. That tap is not on the crown tape yet.
+            guard !stopwatchRunning, !showsOutpost, editingAssignment == nil, steps != 0,
+                  !calc.hasHoldCheckpoint else { return }
+            if registerTab == .storage {
+                guard !showsSettings, !showsPortrait else { return }
+                let current = storageRow ?? 0
+                let last = max(0, calc.model.numberedRegisters.count - LCDView.visibleStorageRows)
+                // Crown up is redo, and it also moves toward the later registers.
+                withAnimation(.easeOut(duration: 0.16)) { storageRow = min(last, max(0, current + steps)) }
+                return
+            }
+            guard abs(steps) < 8 else { return }
+            clearStopwatchResult()
             applyCrown(steps: steps)
         }
+        .onChange(of: editingAssignment != nil) { _, isEditing in
+            crownFocused = !isEditing
+        }
+        .onChange(of: registerTab) { _, tab in
+            if tab != .storage { storageRow = nil }
+            crownFocused = editingAssignment == nil
+        }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { crownFocused = true }
+            if phase == .active {
+                if editingAssignment == nil { crownFocused = true }
+                audience.start()
+                refreshRecentlyUsedCurrencies()
+            } else {
+                audience.stop()
+                if phase == .background { CalculatorStore.flush() }
+            }
+        }
+        .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in
+            if scenePhase == .active { refreshRecentlyUsedCurrencies() }
         }
         .onReceive(Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()) { _ in
-            WatchInput.releaseDelays()
+            guard editingAssignment == nil else { return }
+            if registerTab != .storage { WatchInput.releaseDelays() }
             if !crownFocused { crownFocused = true }
         }
-        .onChange(of: calc.model.fullscreen) { _, isFull in
-            if !isFull {
-                showsPortrait = false
-                showsSettings = false
-            }
+        .onChange(of: angleUnit, initial: true) { _, unit in
+            calc.angleUnit = unit
         }
         .onAppear {
             crownFocused = true
             WatchInput.releaseDelays()
             guard !restored else { return }
             restored = true
+            if conversions[Keypad.cupsKey] == nil, let previous = conversions[Keypad.percentKey] {
+                var migrated = conversions
+                migrated[Keypad.cupsKey] = previous
+                migrated.removeValue(forKey: Keypad.percentKey)
+                if let data = try? JSONEncoder().encode(migrated) { conversionData = data }
+            }
             if let saved = CalculatorStore.load() {
                 calc.restore(saved)
+            }
+            if scenePhase == .active { refreshRecentlyUsedCurrencies() }
+            audience.start()
+            if let shot = ProcessInfo.processInfo.environment["RETRORPN_SHOT"] {
+                applyScreenshot(shot)
             }
         }
     }
 
-    private var lcd: some View {
-        LCDView(calc: calc, showsStack: calc.model.fullscreen, usesLed: usesLed)
+    /// Launch-only gallery frames. Absent unless the process was given RETRORPN_SHOT.
+    private func applyScreenshot(_ name: String) {
+        func tap(_ code: Int) { calc.press(row: code / 5, column: code % 5) }
+        func showStack(_ open: Bool) {
+            if calc.model.fullscreen != open { calc.pressDisplay() }
+        }
+        let sample = [11, 12, 13, 6, 17, 7, 8]
+        let stack = [12, 14, 13, 14, 6, 14, 7]
+        shiftLabels = name == "classic-led-g-labels"
+        switch name {
+        case "keypad-classic-lcd", "keypad-classic-led", "keypad-advanced-lcd", "keypad-advanced-led",
+             "keypad-conversions-lcd", "keypad-conversions-led", "keypad-financial-lcd", "keypad-financial-led",
+             "classic-led-g-labels":
+            showStack(false)
+            keypadMode = name.contains("advanced") ? .advanced
+                : name.contains("conversions") ? .conversions
+                : name.contains("financial") ? .financial
+                : .classic
+            usesLed = name.hasSuffix("led") || name.hasSuffix("g-labels")
+            sample.forEach(tap)
+            if name == "classic-led-g-labels" { tap(4) }
+        case "settings":
+            usesLed = true
+            showStack(true)
+            showsSettings = true
+        case "registers-stack", "registers-statistics", "registers-tvm", "registers-storage":
+            usesLed = true
+            showStack(false)
+            if name == "registers-stack" { stack.forEach(tap) }
+            showStack(true)
+            showsSettings = false
+            registerTab = switch name {
+            case "registers-statistics": .statistics
+            case "registers-tvm": .financial
+            case "registers-storage": .storage
+            default: .stack
+            }
+        case "edit-key", "key-help":
+            showStack(false)
+            keypadMode = .advanced
+            usesLed = true
+            screenshotOpensHelp = name == "key-help"
+            editingAssignment = AssignmentSlot(page: .advanced, code: 5)
+        default:
+            break
+        }
     }
 
-    /// Same immediate press as the keys, framed to the display only.
-    private var stackButton: some View {
-        ImmediateButton {
-            calc.pressDisplay()
-            commit()
-        } label: {
-            lcd
+    @ViewBuilder
+    private func stackButton(_ layout: FaceLayout) -> some View {
+        let display = Color.clear.overlay(alignment: .top) {
+            LCDView(calc: calc, showsStack: false, usesLed: usesLed, contrast: contrast,
+                    showsH: keypadPages.first { $0.mode == keypadMode }?.hasH == true, hArmed: hArmed, hWithG: hWithG,
+                    censorsAudience: audience.shows, stopwatchClock: stopwatchUnlocked ? stopwatchClock : nil)
+                .frame(width: layout.keypadSize.width, height: layout.displayHeight)
+                .padding(.top, layout.topPad)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
+        display.overlay {
+            DisplayTouch(clock: stopwatchClock, canStartStopwatch: stopwatchUnlocked,
+                         onTap: { faceActions.openStack() },
+                         onSwipe: { faceActions.stepHistory($0) },
+                         onStopwatchStart: { faceActions.startStopwatch($0) })
+        }
+    }
+
+    private var stopwatchStopLayer: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($touchingStopwatchStop) { _, touching, _ in touching = true }
+                    .onChanged { _ in stopStopwatch(at: StopwatchClock.now) }
+            )
+            // Consume the whole stop contact, including its release over a key.
+            .allowsHitTesting(stopwatchRunning || touchingStopwatchStop)
+            .accessibilityHidden(!stopwatchRunning)
+            .accessibilityLabel("Stop stopwatch")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { stopStopwatch(at: StopwatchClock.now) }
+    }
+
+    private func openStack() {
+        clearStopwatchResult()
+        toggleStack()
+    }
+
+    private func clearStopwatchResult() {
+        stopwatchClock.clearResult()
+    }
+
+    private func startStopwatch(at release: TimeInterval) {
+        guard stopwatchUnlocked, !stopwatchRunning else { return }
+        cancelCurrencyOperation()
+        stopwatchClock.start(at: release)
+        stopwatchRunning = true
+    }
+
+    private func stopStopwatch(at touchTime: TimeInterval) {
+        guard let elapsed = stopwatchClock.stop(at: touchTime) else { return }
+        stopwatchRunning = false
+        calc.pushStopwatchResult(elapsed)
+        commit()
     }
 
     /// The expanded face gives the stack labels, display theme, and portrait their own controls.
     private func fullscreenFace(width: CGFloat, height: CGFloat) -> some View {
-        let contentWidth = width - 4
-        let creditHeight = max(34, height - 4 - LCDView.idealStackHeight(width: contentWidth))
+        let stackWidth = width - 2
+        let creditHeight = max(26, height - 32 - LCDView.idealStackHeight(width: width - 4))
         return Group {
             if showsSettings {
-                settingsPage
-            } else if showsPortrait {
-                ImmediateButton(action: collapseAll) {
-                    FacePortraitView(usesLed: usesLed)
-                }
+                settingsPage(width: width)
             } else {
-                VStack(spacing: 0) {
-                    LCDView(
-                        calc: calc,
-                        showsStack: true,
-                        usesLed: usesLed,
-                        showsCredit: false,
-                        drawsChrome: false,
-                        stackXOnTop: stackXOnTop,
-                        onLabelTap: flipStack,
-                        onDigitsTap: collapseStack
-                    )
-                    creditRow(width: contentWidth, height: creditHeight)
+                if showsPortrait || showsOutpost {
+                    ZStack {
+                        if outpostPrepared || showsOutpost {
+                            OutpostGameView(usesLed: usesLed, isActive: showsOutpost, hasDiscoveredPrize: stopwatchUnlocked,
+                                            onFindPrize: { stopwatchUnlocked = true }, onExit: collapseAll)
+                                .allowsHitTesting(showsOutpost)
+                                .accessibilityHidden(!showsOutpost)
+                        }
+
+                        if !showsOutpost {
+                            FacePortraitView(usesLed: usesLed, onHowdy: showOutpost, onClose: collapseAll)
+                                .padding(.horizontal, 1)
+                                .background(usesLed ? Theme.led : Theme.lcd)
+                        }
+                    }
+                } else {
+                    VStack(spacing: 0) {
+                        registerTabs
+                        registerDisplay
+                        creditRow(width: width - 4, height: creditHeight)
+                    }
+                    .frame(width: stackWidth)
+                    .frame(maxHeight: .infinity)
                 }
             }
         }
-        .padding(.horizontal, 2)
+        .padding(.horizontal, showsSettings ? 2 : 1)
         .padding(.vertical, 2)
+        .task(id: showsPortrait) {
+            guard showsPortrait else {
+                outpostPrepared = false
+                return
+            }
+            // Let watchOS present the portrait before drawing the game's first frame.
+            try? await Task.sleep(for: .milliseconds(30))
+            if !Task.isCancelled { outpostPrepared = true }
+        }
     }
 
     private func creditRow(width: CGFloat, height: CGFloat) -> some View {
         let textSize = max(7, width * 0.048)
-        return HStack(spacing: 0) {
-            ImmediateButton(action: { showsSettings = true }) {
+        return HStack(spacing: 4) {
+            ImmediateButton(action: { showsSettings = true }, expands: false) {
                 HStack(spacing: 4) {
                     Image(systemName: "gearshape")
                         .font(.system(size: textSize * 1.8, weight: .semibold))
-                    Text(LCDView.creditTitle)
+                    Text("RetroRPN")
                         .lineLimit(1)
-                    Spacer(minLength: 4)
+                        .minimumScaleFactor(0.8)
+                        .overlay(alignment: .bottom) {
+                            Text(LCDView.marketingVersion)
+                                .font(.system(size: max(6, textSize * 0.68), weight: .medium))
+                                .fixedSize()
+                                .alignmentGuide(.bottom) { $0[.top] }
+                        }
                 }
-                .accessibilityLabel("Settings")
+                .accessibilityLabel("Settings, RetroRPN \(LCDView.marketingVersion)")
             }
-            ImmediateButton(action: { showsPortrait = true }, expands: false) {
-                Text("Ashley Feniello")
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.55)
-                    .padding(.leading, 8)
-                    .padding(.trailing, 4)
-            }
+            Spacer(minLength: 4)
+            Text("Ashley Feniello")
+                .lineLimit(1)
+                .minimumScaleFactor(0.55)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { _ in showPortraitImmediately() })
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { showPortraitImmediately() }
         }
         .font(.system(size: textSize, weight: .medium))
         .foregroundStyle(usesLed ? Theme.ledCredit : Theme.credit)
-        .shadow(color: usesLed ? Theme.ledCredit.opacity(0.48) : .clear, radius: 1.15)
-        .padding(.leading, 6)
+        .shadow(color: usesLed ? Theme.ledCredit.opacity(contrast.glowOpacity) : .clear, radius: 1.15)
+        .padding(.horizontal, max(12, width * 0.065))
+        .padding(.bottom, 6)
         .frame(height: height)
     }
 
-    private var settingsPage: some View {
-        VStack(spacing: 6) {
-            HStack {
-                Text("Settings")
-                    .font(.headline)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer()
-                Button("Done", action: collapseAll)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 3)
+    private var registerTabs: some View {
+        HStack(spacing: 1) {
+            displayCloseButton("Close registers")
+            ForEach(RegisterTab.allCases, id: \.self) { tab in
+                Button { registerTab = tab } label: {
+                    Text(tab.rawValue)
+                        .font(.caption2.weight(registerTab == tab ? .bold : .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                        .frame(maxWidth: .infinity, minHeight: 28)
+                        .background {
+                            if registerTab == tab {
+                                Capsule().fill((usesLed ? Theme.ledCredit : Theme.credit).opacity(0.16))
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(registerTab == tab ? .isSelected : [])
             }
+        }
+        .foregroundStyle(usesLed ? Theme.ledCredit : Theme.credit)
+        .padding(.horizontal, 4)
+    }
+
+    @ViewBuilder
+    private var registerDisplay: some View {
+        let stats = ["n", "Σx", "Σx²", "Σy", "Σy²", "Σxy"]
+        let tvm = ["N", "i%", "PV", "PMT", "FV"]
+        let registers: [(label: String, value: Double)]? = switch registerTab {
+        case .stack:
+            nil
+        case .statistics:
+            Array(zip(stats, calc.model.statistics.registers))
+        case .financial:
+            Array(zip(tvm, calc.model.tvmRegisters))
+        case .storage:
+            calc.model.numberedRegisters.enumerated().map { (String($0.offset), $0.element) }
+        }
+        // The five rows stay mounted. Opening the stack only changes opacity, so
+        // the rows are not built or laid out on the tap. The revision leaves the
+        // fullscreen flag out; the digits themselves follow the calculator.
+        let display = KeptStack(revision: stackFaceRevision) {
+            LCDView(calc: calc, showsStack: true, registers: registers,
+                    storagePosition: registerTab == .storage ? $storageRow : nil,
+                    onStorageTap: registerTab == .storage ? { faceActions.collapse() } : nil,
+                    usesLed: usesLed, contrast: contrast, showsH: keypadPages.first { $0.mode == keypadMode }?.hasH == true, showsCredit: false,
+                    drawsChrome: false, stackXOnTop: stackXOnTop,
+                    onLabelTap: registerTab == .stack ? { faceActions.flip() } : nil,
+                    onDigitsTap: registerTab == .stack ? { faceActions.collapseStack() } : nil,
+                    censorsAudience: audience.shows)
+        }
+        .equatable()
+        .accessibilityElement(children: .contain)
+        .accessibilityAction(named: "Close registers", collapseAll)
+        .id(registerTab)
+        if registerTab == .statistics || registerTab == .financial {
+            display.contentShape(Rectangle()).onTapGesture(perform: collapseAll)
+        } else {
+            display
+        }
+    }
+
+    private func settingsPage(width: CGFloat) -> some View {
+        VStack(spacing: 4) {
+            displayCloseButton("Close settings")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                // The clock is on the right. Inset the close control from the
+                // rounded top-left corner so its whole circle stays visible.
+                .padding(.leading, width * 0.065)
             setting("Display", value: usesLed ? "LED" : "LCD") { usesLed.toggle() }
+            setting("Contrast", value: contrast == .medium ? "Med" : contrast.rawValue, showsContrastPreview: true) { savedContrast = contrast.next.rawValue }
+            setting("Angles", value: angleUnit.rawValue) {
+                let units = RPNCalculator.AngleUnit.allCases
+                if let current = units.firstIndex(of: angleUnit) {
+                    savedAngleUnit = units[(current + 1) % units.count].rawValue
+                }
+            }
             setting("Stack", value: stackXOnTop ? "Top down" : "Bottom up", action: flipStack)
             setting("Keypad", value: leftHanded ? "Left-handed" : "Right-handed") { leftHanded.toggle() }
+            setting("Dynamic labels", value: shiftLabels ? "On" : "Off") { shiftLabels.toggle() }
         }
         .font(.system(.footnote, design: .monospaced).weight(.semibold))
         .foregroundStyle(usesLed ? Theme.ledCredit : Theme.credit)
-        .shadow(color: usesLed ? Theme.ledCredit.opacity(0.48) : .clear, radius: 1.15)
         .buttonStyle(SettingsButtonStyle())
-        .padding(8)
+        .padding(.horizontal, 12)
+        .padding(.top, 5)
+        .padding(.bottom, 12)
     }
 
-    private func setting(_ title: String, value: String, action: @escaping () -> Void) -> some View {
+    private func displayCloseButton(_ title: String) -> some View {
+        Button(action: collapseAll) {
+            Label(title, systemImage: "xmark.circle")
+                .labelStyle(.iconOnly)
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 28, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func setting(_ title: String, value: String, showsContrastPreview: Bool = false,
+                         action: @escaping () -> Void) -> some View {
         Button {
             var transaction = Transaction(animation: nil)
             transaction.disablesAnimations = true
@@ -206,22 +654,34 @@ struct CalculatorView: View {
         } label: {
             HStack(spacing: 4) {
                 Text(title)
+                    .shadow(color: settingsGlow, radius: 1.15)
                 Spacer(minLength: 2)
                 Text(value)
                     .bold()
+                    .shadow(color: settingsGlow, radius: 1.15)
+                if showsContrastPreview {
+                    ContrastPreview(usesLed: usesLed, contrast: contrast)
+                }
             }
             .lineLimit(1)
             .minimumScaleFactor(0.65)
             .padding(.horizontal, 6)
             .frame(maxHeight: .infinity)
             .contentShape(Rectangle())
-            .overlay {
-                RoundedRectangle(cornerRadius: 3)
-                    .strokeBorder(usesLed ? Theme.ledCredit : Theme.credit.opacity(0.55))
-            }
+            .overlay { settingsButtonOutline }
         }
         .accessibilityLabel(title)
         .accessibilityValue(value)
+    }
+
+    private var settingsGlow: Color {
+        usesLed ? Theme.ledCredit.opacity(contrast.glowOpacity) : .clear
+    }
+
+    private var settingsButtonOutline: some View {
+        RoundedRectangle(cornerRadius: 3)
+            .strokeBorder(usesLed ? Theme.ledCredit : Theme.credit.opacity(0.55))
+            .allowsHitTesting(false)
     }
 
     private func flipStack() {
@@ -230,28 +690,308 @@ struct CalculatorView: View {
     }
 
     private func collapseStack() {
-        calc.pressDisplay()
-        commit()
+        guard calc.model.fullscreen else { return }
+        toggleStack()
     }
 
-    private func collapseAll() {
-        showsSettings = false
-        showsPortrait = false
-        if calc.model.fullscreen {
-            calc.pressDisplay()
+    private func bindFaceActions() {
+        faceActions.collapse = { collapseAll() }
+        faceActions.collapseStack = { collapseStack() }
+        faceActions.flip = { flipStack() }
+        faceActions.openStack = { openStack() }
+        faceActions.stepHistory = { steps in
+            guard !stopwatchRunning, editingAssignment == nil, !calc.hasHoldCheckpoint else { return }
+            clearStopwatchResult()
+            applyCrown(steps: steps)
+        }
+        faceActions.pressKey = { pressKey($0) }
+        faceActions.editAssignment = { page, code in
+            cancelCurrencyOperation()
+            editingAssignment = AssignmentSlot(page: page, code: code)
+        }
+        faceActions.applyConversion = { applyConversion($0, reverse: $1) }
+        faceActions.enterDown = { keyFeedback.press() }
+        faceActions.beginHold = {
+            cancelCurrencyOperation()
+            calc.beginHoldCheckpoint()
+        }
+        faceActions.finishHold = { cancelled in
+            if cancelled { cancelCurrencyOperation() }
+            calc.finishHoldCheckpoint(cancelled: cancelled)
             commit()
+        }
+        faceActions.startStopwatch = { startStopwatch(at: $0) }
+    }
+
+    fileprivate struct KeypadRevision: Equatable {
+        var flashedCode: Int?
+        var xOnTop: Bool
+        var leftHanded: Bool
+        var mode: KeypadMode
+        var pages: [KeypadPage]
+        var usesLed: Bool
+        var hArmed: Bool
+        var hWithG: Bool
+        var fShift: Bool
+        var gShift: Bool
+        var shiftLabels: Bool
+        var awaitingFixDigit: Bool
+        var awaitingRegisterSelection: Bool
+        var selectingTVMRegister: Bool
+        var recording: Bool
+        var screenSize: CGSize
+        var keypadWidth: CGFloat
+        var displayHeight: CGFloat
+        var keypadHeight: CGFloat
+        var gap: CGFloat
+        var conversions: [Int: ConversionChoice]
+        var assignments: [String: KeyAssignments]
+        var contrast: DisplayContrast
+        var stopwatchUnlocked: Bool
+    }
+
+    private func keypadRevision(layout: FaceLayout, screenSize: CGSize) -> KeypadRevision {
+        KeypadRevision(
+            flashedCode: flashedCode, xOnTop: stackXOnTop, leftHanded: leftHanded, mode: keypadMode,
+            pages: keypadPages, usesLed: usesLed, hArmed: hArmed, hWithG: hWithG,
+            fShift: screen.fMode, gShift: screen.gMode, shiftLabels: shiftLabels,
+            awaitingFixDigit: screen.awaitingFixDigit, awaitingRegisterSelection: screen.awaitingRegisterSelection,
+            selectingTVMRegister: screen.selectingTVMRegister, recording: screen.recMode,
+            screenSize: screenSize, keypadWidth: layout.keypadSize.width, displayHeight: layout.displayHeight,
+            keypadHeight: layout.keypadSize.height, gap: layout.gap, conversions: conversions,
+            assignments: keyAssignments, contrast: contrast, stopwatchUnlocked: stopwatchUnlocked
+        )
+    }
+
+    /// Everything that changes the expanded rows except the stack digits, which
+    /// follow the calculator on their own. Fullscreen is not part of it.
+    private var stackFaceRevision: String {
+        let extra: String
+        switch registerTab {
+        case .stack:
+            extra = ""
+        case .statistics:
+            extra = calc.model.statistics.registers.map(\.description).joined(separator: ",")
+        case .financial:
+            extra = calc.model.tvmRegisters.map(\.description).joined(separator: ",")
+        case .storage:
+            extra = calc.model.numberedRegisters.map(\.description).joined(separator: ",")
+        }
+        let hasH = keypadPages.first { $0.mode == keypadMode }?.hasH == true
+        return [
+            usesLed ? "led" : "lcd", contrast.rawValue, registerTab.rawValue,
+            String(storageRow ?? -1), stackXOnTop ? "top" : "bottom",
+            audience.shows ? "censor" : "open", hasH ? "h" : "",
+            showsSettings ? "settings" : "", showsPortrait ? "portrait" : "",
+            showsOutpost ? "outpost" : "", outpostPrepared ? "ready" : "",
+            angleUnit.rawValue, leftHanded ? "left" : "right", shiftLabels ? "shift" : "",
+            extra,
+        ].joined(separator: "|")
+    }
+
+    private func toggleStack() {
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { calc.pressDisplay() }
+    }
+
+    private func showPortraitImmediately() {
+        guard !showsPortrait else { return }
+        withTransaction(Transaction(animation: nil)) {
+            showsPortrait = true
         }
     }
 
+    private func showOutpost() {
+        withTransaction(Transaction(animation: nil)) {
+            showsOutpost = true
+        }
+    }
+
+    private func collapseAll() {
+        outpostPrepared = false
+        registerTab = .stack
+        showsOutpost = false
+        showsSettings = false
+        showsPortrait = false
+        collapseStack()
+    }
+
+    private func updateKeypadPage(_ action: KeyAssignmentEditor.PageAction, current: KeypadPage) {
+        var pages = keypadPages
+        guard let index = pages.firstIndex(where: { $0.mode == current.mode }) else { return }
+        switch action {
+        case .add(let template):
+            let mode = template ?? KeypadMode(rawValue: "custom-" + UUID().uuidString)
+            guard !pages.contains(where: { $0.mode == mode }) else { return }
+            let newPage = KeypadPage.defaults.first { $0.mode == mode } ?? KeypadPage(mode: mode)
+            pages.insert(newPage, at: index + 1)
+            updateKeypadPages(pages, select: mode)
+        case .delete:
+            guard pages.count > 1 else { return }
+            pages.remove(at: index)
+            saveAssignments(keyAssignments.filter { !$0.key.hasPrefix(current.mode.rawValue + ".") },
+                            conversions: current.mode == .conversions ? conversions.filter { $0.key >= 100 } : conversions)
+            updateKeypadPages(pages, select: pages[min(index, pages.count - 1)].mode)
+        case .toggleG, .toggleF, .toggleH:
+            switch action {
+            case .toggleG: pages[index].hasG.toggle()
+            case .toggleF: pages[index].hasF.toggle()
+            case .toggleH: pages[index].hasH.toggle()
+            default: break
+            }
+            updateKeypadPages(pages, select: current.mode)
+        }
+    }
+
+    private func restoreAssignments(_ scope: KeyAssignmentEditor.RestoreScope, for slot: AssignmentSlot) {
+        var updated = keyAssignments
+        var choices = conversions
+        switch scope {
+        case .key:
+            updated.removeValue(forKey: slot.id)
+            if slot.page == .conversions { choices.removeValue(forKey: slot.code) }
+        case .keypad:
+            updated = updated.filter { !$0.key.hasPrefix(slot.page.rawValue + ".") }
+            if slot.page == .conversions { choices = choices.filter { $0.key >= 100 } }
+            let defaults = KeypadPage.defaults.first { $0.mode == slot.page } ?? KeypadPage(mode: slot.page)
+            updateKeypadPages(keypadPages.map { $0.mode == slot.page ? defaults : $0 }, select: slot.page)
+        case .all:
+            cancelCurrencyOperation()
+            for request in pendingCurrencyRefreshes.values { request.task.cancel() }
+            pendingCurrencyRefreshes.removeAll()
+            currencyRetryAfter.removeAll()
+            updated = [:]
+            choices = [:]
+            oldMultiplyG = 110
+            oldMultiplyF = 45
+            oldMultiplyH = 72
+            let pages = KeypadPage.defaults
+            updateKeypadPages(pages, select: pages.contains(where: { $0.mode == slot.page }) ? slot.page : .classic)
+        }
+        saveAssignments(updated, conversions: choices)
+    }
+
+    private func saveAssignments(_ assignments: [String: KeyAssignments], conversions: [Int: ConversionChoice]) {
+        let retained = Set(assignments.values.flatMap { assignments in
+            assignments.filter { $0.key != "Macro" }.values.compactMap { KeypadDefinitions.conversionReference($0)?.key }
+        })
+        let choices = conversions.filter { $0.key < 100 || retained.contains($0.key) }
+        if let data = try? JSONEncoder().encode(choices) { conversionData = data }
+        if let data = try? JSONEncoder().encode(assignments) { assignmentData = data }
+    }
+
+    private func saveConversion(_ choice: ConversionChoice?, at code: Int) {
+        var updated = conversions
+        updated[code] = choice
+        if code == Keypad.cupsKey { updated.removeValue(forKey: Keypad.percentKey) }
+        if let data = try? JSONEncoder().encode(updated) { conversionData = data }
+    }
+
+    private func warmDefaultCurrencies() {
+        guard !didWarmDefaultCurrencies else { return }
+        didWarmDefaultCurrencies = true
+        for code in [12, 13] {
+            guard conversions[code] == nil, let choice = ConversionEditor.defaultChoice(for: code) else { continue }
+            saveConversion(choice, at: code)
+            refreshCurrency(code, choice: choice)
+        }
+    }
+
+    private func refreshRecentlyUsedCurrencies() {
+        warmDefaultCurrencies()
+        for (code, choice) in conversions {
+            guard let used = choice.lastUsed, used.timeIntervalSinceNow > -ConversionChoice.quoteLifetime else { continue }
+            refreshCurrency(code, choice: choice)
+        }
+    }
+
+    private func cancelCurrencyOperation() {
+        guard fetchingCurrency || currencyStatus != nil else { return }
+        currencyOperation = UUID()
+        currencyStatus = nil
+        fetchingCurrency = false
+    }
+
+    @discardableResult
+    private func refreshCurrency(_ code: Int, choice: ConversionChoice, onDemand: Bool = false) -> Task<ConversionChoice?, Never>? {
+        guard choice.needsQuote || (choice.category == "Currency" && !choice.manual && choice.rate == nil) else { return nil }
+        var comparable = choice
+        comparable.lastUsed = nil
+        if let pending = pendingCurrencyRefreshes[code], pending.choice == comparable { return pending.task }
+        guard onDemand || (currencyRetryAfter[code] ?? .distantPast) <= Date() else { return nil }
+        let request = comparable
+        let task = Task { @MainActor () -> ConversionChoice? in
+            defer {
+                if pendingCurrencyRefreshes[code]?.choice == request { pendingCurrencyRefreshes[code] = nil }
+            }
+            do {
+                var updated = try await choice.refreshingQuote()
+                guard !Task.isCancelled, var current = conversions[code] else { return nil }
+                updated.lastUsed = current.lastUsed
+                current.lastUsed = nil
+                guard current == request else { return nil }
+                saveConversion(updated, at: code)
+                return updated
+            } catch {
+                guard !Task.isCancelled else { return nil }
+                currencyRetryAfter[code] = Date().addingTimeInterval(15 * 60)
+                return nil
+            }
+        }
+        pendingCurrencyRefreshes[code] = CurrencyRefresh(choice: request, task: task)
+        return task
+    }
+
+    private func applyConversion(_ code: Int, reverse: Bool) -> Bool {
+        cancelCurrencyOperation()
+        guard !calc.model.fullscreen,
+              var choice = conversions[code] ?? ConversionEditor.defaultChoice(for: code) else { return false }
+        if choice.category == "Currency" && !choice.manual {
+            choice.lastUsed = Date()
+            saveConversion(choice, at: code)
+            if let pending = refreshCurrency(code, choice: choice, onDemand: true) {
+                let operation = currencyOperation
+                currencyStatus = "Fetching rate…"
+                fetchingCurrency = true
+                Task { @MainActor in
+                    let updated = await pending.value
+                    guard operation == currencyOperation else { return }
+                    fetchingCurrency = false
+                    if let updated {
+                        currencyStatus = nil
+                        runConversion(updated, reverse: reverse)
+                    } else {
+                        currencyStatus = "Rate unavailable"
+                    }
+                }
+                return true
+            }
+        }
+        runConversion(choice, reverse: reverse)
+        return true
+    }
+
+    private func runConversion(_ choice: ConversionChoice, reverse: Bool) {
+        guard let recipe = choice.recipe(reverse: reverse) else { return }
+        keyFeedback.press()
+        calc.pressConversion(recipe)
+        commit()
+    }
+
     private func pressKey(_ code: Int) {
+        clearStopwatchResult()
+        cancelCurrencyOperation()
+        audience.noteUse()
         calc.press(row: code / 5, column: code % 5)
-        if code != 14 && code != RPNCalculator.exponentKey { keyPressCount &+= 1 }
+        if code != 14 && code != RPNCalculator.exponentKey { keyFeedback.press() }
         commit()
     }
 
     /// Crown-up increases the detent and redoes one keystroke per click.
     private func applyCrown(steps: Int) {
         guard steps != 0 else { return }
+        cancelCurrencyOperation()
         var changed = false
         var replayed: Int?
         if steps > 0 {
@@ -274,14 +1014,84 @@ struct CalculatorView: View {
     private func pulse(_ code: Int) {
         flashToken += 1
         let token = flashToken
-        flashedCode = code == RPNCalculator.exponentKey ? 14 : code
+        if RPNCalculator.advancedFunctionKeys.contains(code) {
+            flashedCode = Keypad.advancedFunctions[code - RPNCalculator.advancedFunctionKeys.lowerBound]
+        } else {
+            flashedCode = code == RPNCalculator.exponentKey ? 14 : code
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
             if flashToken == token { flashedCode = nil }
         }
     }
 
     private func commit() {
+        guard !calc.hasHoldCheckpoint else { return }
         CalculatorStore.save(calc.model)
+    }
+}
+
+private struct CalculatorScreenState: Equatable {
+    let fMode: Bool
+    let gMode: Bool
+    let recMode: Bool
+    let awaitingFixDigit: Bool
+    let awaitingRegisterSelection: Bool
+    let selectingTVMRegister: Bool
+
+    init(_ model: RPNCalculator.Model) {
+        fMode = model.fMode
+        gMode = model.gMode
+        recMode = model.recMode
+        awaitingFixDigit = model.awaitingFixDigit
+        awaitingRegisterSelection = model.awaitingRegisterSelection
+        selectingTVMRegister = model.selectingTVMRegister
+    }
+}
+
+/// Remembers the stack visibility without invalidating the calculator view.
+private final class FullscreenEdge {
+    var shown = false
+}
+
+/// Fades the keypad or the stack. Observes the calculator directly, so opening
+/// the stack does not rebuild the rest of the face.
+private struct FullscreenFade: ViewModifier {
+    @ObservedObject var calc: RPNCalculator
+    var visibleWhenFull: Bool
+
+    func body(content: Content) -> some View {
+        let shown = calc.model.fullscreen == visibleWhenFull
+        content
+            .opacity(shown ? 1 : 0)
+            .allowsHitTesting(shown)
+            .accessibilityHidden(!shown)
+    }
+}
+
+private struct FaceBackground: View {
+    @ObservedObject var calc: RPNCalculator
+    var usesLed: Bool
+
+    var body: some View {
+        (calc.model.fullscreen ? (usesLed ? Theme.led : Theme.lcd) : Theme.background)
+            .ignoresSafeArea()
+    }
+}
+
+private final class KeyFeedback: ObservableObject {
+    @Published private(set) var count = 0
+
+    func press() { count &+= 1 }
+}
+
+private struct KeyFeedbackView: View {
+    @ObservedObject var feedback: KeyFeedback
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .sensoryFeedback(.impact(weight: .heavy), trigger: feedback.count)
     }
 }
 
@@ -317,12 +1127,8 @@ private struct FaceLayout {
         let height = max(1, size.height - topPad - bottomPad)
         // Close to the keys, with a visible gap so the LCD is not sitting on them.
         let gap = max(1.5, width * 0.008) + 1
-        let keyWidth = (width - gap * 4) / 5
-        let keypadWidth = keyWidth * 5 + gap * 4
-        // Same chrome as LCDView: horizontal padding, the annunciator, and the gap beside it.
-        let cellWidth = max(1, (keypadWidth - 6 - 13 - 6) / 7)
-        let digitHeight = cellWidth * (53.0 / 43.0)
-        let displayHeight = digitHeight + 10
+        let keypadWidth = width
+        let displayHeight = LCDView.compactDisplayHeight(width: keypadWidth - 6)
         let keypadHeight = max(1, height - displayHeight - gap)
         return FaceLayout(
             topPad: topPad,
@@ -339,7 +1145,12 @@ private struct FaceLayout {
 /// while it decides the touch is not a scroll. There is no scroll view on this
 /// screen, so that wait is the whole delay.
 private enum WatchInput {
+    private static var lastFullWalk = Date.distantPast
+
     static func releaseDelays() {
+        let now = Date()
+        guard now.timeIntervalSince(lastFullWalk) >= 0.25 else { return }
+        lastFullWalk = now
         guard let appType = NSClassFromString("UIApplication") as? NSObject.Type,
               let app = appType.perform(NSSelectorFromString("sharedApplication"))?.takeUnretainedValue() as? NSObject else {
             return
@@ -384,5 +1195,282 @@ private enum WatchInput {
         let setter = "set" + key.prefix(1).uppercased() + key.dropFirst() + ":"
         guard object.responds(to: NSSelectorFromString(setter)) else { return }
         object.setValue(false, forKey: key)
+    }
+}
+
+/// Owns the display contact independently of the changing readout.
+private struct DisplayTouch: View {
+    let clock: StopwatchClock
+    let canStartStopwatch: Bool
+    var onTap: () -> Void
+    var onSwipe: (Int) -> Void
+    var onStopwatchStart: (TimeInterval) -> Void
+
+    @State private var contact = Contact()
+    @GestureState private var touching = false
+
+    private final class Contact {
+        var hold: Task<Void, Never>?
+        var moved = false
+    }
+
+    var body: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($touching) { _, active, _ in active = true }
+                    .onChanged { value in
+                        guard !clock.running, !contact.moved else { return }
+                        if hypot(value.translation.width, value.translation.height) > 9 {
+                            reset()
+                            contact.moved = true
+                            return
+                        }
+                        guard canStartStopwatch, contact.hold == nil else { return }
+                        contact.hold = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(450))
+                            if !Task.isCancelled { clock.showReady() }
+                        }
+                    }
+                    .onEnded { value in
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        let tap = !contact.moved && hypot(dx, dy) <= 9
+                        let start = canStartStopwatch && tap && clock.ready
+                        reset(dismissReady: !start)
+                        guard !clock.running else { return }
+                        if abs(dx) >= 22, abs(dx) > abs(dy) {
+                            onSwipe(dx < 0 ? -1 : 1)
+                        } else if start {
+                            onStopwatchStart(StopwatchClock.now)
+                        } else if tap {
+                            onTap()
+                        }
+                    }
+            )
+            .onChange(of: touching) { _, active in
+                guard !active else { return }
+                // A cancelled contact has no onEnded.
+                Task { @MainActor in
+                    await Task.yield()
+                    if !touching { reset() }
+                }
+            }
+            .onDisappear { reset() }
+            .accessibilityLabel("Display, show the stack")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { onTap() }
+            .accessibilityActions {
+                Button("Undo") { onSwipe(-1) }
+                Button("Redo") { onSwipe(1) }
+                if canStartStopwatch {
+                    Button("Start stopwatch") { onStopwatchStart(StopwatchClock.now) }
+                }
+            }
+    }
+
+    private func reset(dismissReady: Bool = true) {
+        contact.hold?.cancel()
+        contact.hold = nil
+        contact.moved = false
+        if dismissReady { clock.dismissReady() }
+    }
+}
+
+final class StopwatchClock: ObservableObject {
+    private enum Phase {
+        case idle
+        case ready(previous: TimeInterval?)
+        case running(TimeInterval)
+        case stopped(TimeInterval)
+    }
+
+    @Published private var phase = Phase.idle
+
+    var ready: Bool { if case .ready = phase { true } else { false } }
+    var running: Bool { if case .running = phase { true } else { false } }
+
+    static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    func elapsed(now: TimeInterval) -> TimeInterval? {
+        switch phase {
+        case .idle, .ready: nil
+        case .running(let start): max(0, now - start)
+        case .stopped(let seconds): seconds
+        }
+    }
+
+    func showReady() {
+        switch phase {
+        case .idle: phase = .ready(previous: nil)
+        case .stopped(let previous): phase = .ready(previous: previous)
+        case .ready, .running: break
+        }
+    }
+
+    func dismissReady() {
+        if case .ready(let previous) = phase {
+            phase = previous.map(Phase.stopped) ?? .idle
+        }
+    }
+
+    func start(at release: TimeInterval) {
+        phase = .running(release)
+    }
+
+    func stop(at touchTime: TimeInterval) -> TimeInterval? {
+        guard case .running(let start) = phase, touchTime > start else { return nil }
+        let elapsed = max(0, touchTime - start)
+        phase = .stopped(elapsed)
+        return floor(elapsed * 1000) / 1000
+    }
+
+    func clearResult() {
+        if case .stopped = phase { phase = .idle }
+    }
+}
+
+/// Uses Core Motion's fused attitude, with the last keypress as the viewing reference.
+private final class WristAudience: ObservableObject {
+    @Published private(set) var presenting = false
+    var shows: Bool { presenting }
+    private let motion = CMMotionManager()
+    private var detector = WristAudienceDetector()
+
+    func start() {
+        guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
+        motion.deviceMotionUpdateInterval = 0.05
+        motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
+            guard let self, let data, self.motion.isDeviceMotionActive else { return }
+            self.detector.observe(self.orientation(data), faceDown: data.gravity.z > 0.85, at: data.timestamp)
+            self.publishPose()
+        }
+    }
+
+    func stop() {
+        motion.stopDeviceMotionUpdates()
+        detector = WristAudienceDetector()
+        publishPose()
+    }
+
+    func noteUse() {
+        guard let data = motion.deviceMotion, data.gravity.z <= 0.85 else { return }
+        detector.recenter(on: orientation(data))
+        publishPose()
+    }
+
+    private func orientation(_ data: CMDeviceMotion) -> WristAudienceDetector.Orientation {
+        let attitude = data.attitude.quaternion
+        return .init(x: attitude.x, y: attitude.y, z: attitude.z, w: attitude.w)
+    }
+
+    private func publishPose() {
+        if presenting != detector.presenting { presenting = detector.presenting }
+    }
+}
+
+/// Buttons inside the kept stack call through here, so the rows can stay mounted
+/// while the actions still see the latest view state.
+private final class FaceActions {
+    var collapse: () -> Void = {}
+    var collapseStack: () -> Void = {}
+    var flip: () -> Void = {}
+    var openStack: () -> Void = {}
+    var stepHistory: (Int) -> Void = { _ in }
+    var pressKey: (Int) -> Void = { _ in }
+    var editAssignment: (KeypadMode, Int) -> Void = { _, _ in }
+    var applyConversion: (Int, Bool) -> Bool = { _, _ in false }
+    var enterDown: () -> Void = {}
+    var beginHold: () -> Void = {}
+    var finishHold: (Bool) -> Void = { _ in }
+    var startStopwatch: (TimeInterval) -> Void = { _ in }
+}
+
+/// Holds the expanded readout still when nothing about it changed. Opening and
+/// closing the stack is an opacity change on top of this, not a new layout.
+private struct KeptStack<Revision: Equatable, Content: View>: View, Equatable {
+    var revision: Revision
+    @ViewBuilder var content: () -> Content
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.revision == rhs.revision }
+
+    var body: some View { content() }
+}
+
+/// A concrete view, so an unchanged keypad or stack is not part of the parent's
+/// generic type. SwiftUI was rebuilding the layout metadata for that whole tree
+/// on every open and close.
+private struct Host<Revision: Equatable>: View, Equatable {
+    var revision: Revision
+    var make: () -> AnyView
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.revision == rhs.revision }
+
+    var body: some View { make() }
+}
+
+/// A user default that does not listen for changes. AppStorage does, so saving
+/// the calculator was rebuilding the whole face.
+@propertyWrapper
+struct StoredDefault<Value>: DynamicProperty {
+    @State private var stored: Value
+    private let key: String
+    private let save: (String, Value) -> Void
+
+    var wrappedValue: Value {
+        get { stored }
+        nonmutating set {
+            stored = newValue
+            save(key, newValue)
+        }
+    }
+
+    var projectedValue: Binding<Value> {
+        Binding(get: { stored }, set: { newValue in
+            stored = newValue
+            save(key, newValue)
+        })
+    }
+
+    private init(initial: Value, key: String, save: @escaping (String, Value) -> Void) {
+        _stored = State(initialValue: initial)
+        self.key = key
+        self.save = save
+    }
+}
+
+extension StoredDefault where Value == Bool {
+    init(wrappedValue: Bool, _ key: String) {
+        let initial = UserDefaults.standard.object(forKey: key) as? Bool ?? wrappedValue
+        self.init(initial: initial, key: key) { UserDefaults.standard.set($1, forKey: $0) }
+    }
+}
+
+extension StoredDefault where Value == Int {
+    init(wrappedValue: Int, _ key: String) {
+        let initial = UserDefaults.standard.object(forKey: key) as? Int ?? wrappedValue
+        self.init(initial: initial, key: key) { UserDefaults.standard.set($1, forKey: $0) }
+    }
+}
+
+extension StoredDefault where Value == String {
+    init(wrappedValue: String, _ key: String) {
+        let initial = UserDefaults.standard.string(forKey: key) ?? wrappedValue
+        self.init(initial: initial, key: key) { UserDefaults.standard.set($1, forKey: $0) }
+    }
+}
+
+extension StoredDefault where Value == Data {
+    init(wrappedValue: Data, _ key: String) {
+        let initial = UserDefaults.standard.data(forKey: key) ?? wrappedValue
+        self.init(initial: initial, key: key) { UserDefaults.standard.set($1, forKey: $0) }
+    }
+}
+
+extension StoredDefault where Value == KeypadMode {
+    init(wrappedValue: KeypadMode, _ key: String) {
+        let initial = UserDefaults.standard.string(forKey: key).flatMap(KeypadMode.init(rawValue:)) ?? wrappedValue
+        self.init(initial: initial, key: key) { UserDefaults.standard.set($1.rawValue, forKey: $0) }
     }
 }

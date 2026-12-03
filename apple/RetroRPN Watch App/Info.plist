@@ -4,11 +4,15 @@
 <dict>
 	<key>WKApplication</key>
 	<true/>
-	<key>WKWatchOnly</key>
+	<key>WKCompanionAppBundleIdentifier</key>
+	<string>com.tmf.retrorpn</string>
+	<key>WKRunsIndependentlyOfCompanionApp</key>
 	<true/>
 	<key>CFBundleDisplayName</key>
 	<string>RetroRPN</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
+	<key>NSMotionUsageDescription</key>
+	<string>RetroRPN uses motion to adjust the display when the watch changes orientation.</string>
 </dict>
 </plist>

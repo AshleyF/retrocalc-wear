@@ -7,14 +7,120 @@ import Foundation
 /// into its programs. The square legend layout is the one drawn on the watch,
 /// so program A lives on divide and `1/x` lives on 6.
 public final class RPNCalculator: ObservableObject {
+    public enum AngleUnit: String, CaseIterable {
+        case radians = "Radians"
+        case degrees = "Degrees"
+
+        fileprivate var radiansPerUnit: Double {
+            switch self {
+            case .radians: 1
+            case .degrees: .pi / 180
+            }
+        }
+    }
+
+    public var angleUnit: AngleUnit = .radians
     public static let exponentKey = 20
+    static let advancedValueKeys = 21...37
+    public static let advancedFunctionKeys = 41...97
+    public static let fixKey = 76
+    public static let autoFormatKey = 77
+    public static let numberedStoreKey = 78
+    public static let numberedRecallKey = 79
+    public static let conversionKeys = 80...97
+    public static let assignableFunctionKeys = 110...114
+    public static let emptyAssignmentKey = 115
+    private static let tvmKeys = 130...142
+    private static let additionalFunctionKeys = 143...167
+    public static let customConversionBase = 1000
+
+    public struct Conversion: Codable, Equatable {
+        public let label: String
+        public let scale: Double
+        public let offset: Double
+        public let keepsInput: Bool
+
+        public init(label: String, scale: Double, offset: Double = 0, keepsInput: Bool = false) {
+            self.label = label
+            self.scale = scale
+            self.offset = offset
+            self.keepsInput = keepsInput
+        }
+    }
+
+    public func pressConversion(_ conversion: Conversion) {
+        guard !state.awaitingFixDigit, !state.awaitingNumberedRegister, conversion.scale.isFinite, conversion.offset.isFinite else { return }
+        let index: Int
+        if let existing = state.customConversions.firstIndex(of: conversion) {
+            index = existing
+        } else {
+            index = state.customConversions.count
+            state.customConversions.append(conversion)
+        }
+        let code = Self.customConversionBase + index
+        press(row: code / 5, column: code % 5)
+    }
+    public static let inverseHyperbolicKeys = 58...60
+    public static let percentChangeKey = 67
+    public static let gammaKey = 68
+
+    enum NumberedMemoryAction: String, Codable { case store, recall, tvmRecall }
+
+    public struct Statistics: Codable, Equatable {
+        public fileprivate(set) var count = 0
+        public fileprivate(set) var sumX = 0.0
+        public fileprivate(set) var sumXX = 0.0
+        public fileprivate(set) var sumY = 0.0
+        public fileprivate(set) var sumYY = 0.0
+        public fileprivate(set) var sumXY = 0.0
+        fileprivate var meanX = 0.0
+        fileprivate var meanY = 0.0
+        fileprivate var spreadX = 0.0
+        fileprivate var spreadY = 0.0
+        fileprivate var cross = 0.0
+
+        public var registers: [Double] {
+            [Double(count), sumX, sumXX, sumY, sumYY, sumXY]
+        }
+
+        fileprivate mutating func accumulate(x: Double, y: Double, direction: Int) -> Bool {
+            guard x.isFinite, y.isFinite, count + direction >= 0 else { return false }
+            if count + direction == 0 {
+                self = Statistics()
+                return true
+            }
+            count += direction
+            let weight = Double(direction)
+            sumX += weight * x
+            sumXX += weight * x * x
+            sumY += weight * y
+            sumYY += weight * y * y
+            sumXY += weight * x * y
+            // Track centered sums too, so small deviations survive large offsets.
+            let dx = x - meanX, dy = y - meanY
+            meanX += weight * dx / Double(count)
+            meanY += weight * dy / Double(count)
+            spreadX += weight * dx * (x - meanX)
+            spreadY += weight * dy * (y - meanY)
+            cross += weight * dx * (y - meanY)
+            if count == 1 {
+                spreadX = 0
+                spreadY = 0
+                cross = 0
+            }
+            return true
+        }
+    }
 
     public struct Model: Equatable, Codable {
         public var x: Double = 0
         public var y: Double = 0
         public var z: Double = 0
         public var t: Double = 0
+        public var lastX: Double = 0
         public var display: String = "0"
+        public var fixedDecimals: Int?
+        public fileprivate(set) var awaitingFixDigit = false
         public var editing: Bool = true
         var hasTypedMantissa = false
         public var fMode: Bool = false
@@ -22,13 +128,17 @@ public final class RPNCalculator: ObservableObject {
         public var recMode: Bool = false
         public var fullscreen: Bool = false
         public var stored: Double = 0
-        public var programs: [[Int]] = [[], [], [], []]
-        /// A, B, C, and D, beside the four programs.
-        public var values: [Double] = [0, 0, 0, 0]
-        /// G F ST is waiting for a letter. Any other key stores into ST instead.
-        public var letterStore: Bool = false
-        /// F G RC is waiting for a letter. Any other key cancels the recall.
-        public var letterRecall: Bool = false
+        public var programs: [[Int]] = Array(repeating: [], count: 26)
+        public var customConversions: [Conversion] = []
+        public var statistics = Statistics()
+        public var numberedRegisters: [Double] = Array(repeating: 0, count: 10)
+        var numberedMemoryAction: NumberedMemoryAction?
+        public var awaitingRegisterSelection: Bool { numberedMemoryAction != nil }
+        public var selectingTVMRegister: Bool { numberedMemoryAction == .tvmRecall }
+        fileprivate var awaitingNumberedRegister: Bool { numberedMemoryAction == .store || numberedMemoryAction == .recall }
+        public var tvmRegisters = Array(repeating: 0.0, count: 5)
+        public var tvmBegins = false
+        public var cashFlows: [Double] = []
         /// The next number raises the stack. ENTER, clear X, and store turn this
         /// off, so that number replaces X. X and Y already hold their values.
         public var lift: Bool = true
@@ -37,8 +147,9 @@ public final class RPNCalculator: ObservableObject {
         public init() {}
 
         private enum CodingKeys: String, CodingKey {
-            case x, y, z, t, display, editing, fMode, gMode, recMode, fullscreen
-            case stored, programs, progNum, values, letterStore, letterRecall, lift, hasTypedMantissa
+            case x, y, z, t, lastX, display, editing, fMode, gMode, recMode, fullscreen
+            case numberedRegisters, numberedMemoryAction, customConversions, statistics, tvmBegins, tvmRegisters, cashFlows
+            case stored, programs, progNum, lift, hasTypedMantissa, fixedDecimals, awaitingFixDigit
         }
 
         public init(from decoder: Decoder) throws {
@@ -47,7 +158,10 @@ public final class RPNCalculator: ObservableObject {
             y = try container.decode(Double.self, forKey: .y)
             z = try container.decode(Double.self, forKey: .z)
             t = try container.decode(Double.self, forKey: .t)
+            lastX = try container.decodeIfPresent(Double.self, forKey: .lastX) ?? 0
             display = try container.decode(String.self, forKey: .display)
+            fixedDecimals = try container.decodeIfPresent(Int.self, forKey: .fixedDecimals)
+            awaitingFixDigit = try container.decodeIfPresent(Bool.self, forKey: .awaitingFixDigit) ?? false
             editing = try container.decode(Bool.self, forKey: .editing)
             hasTypedMantissa = try container.decodeIfPresent(Bool.self, forKey: .hasTypedMantissa) ?? (display != "0")
             fMode = try container.decode(Bool.self, forKey: .fMode)
@@ -56,11 +170,23 @@ public final class RPNCalculator: ObservableObject {
             fullscreen = try container.decode(Bool.self, forKey: .fullscreen)
             stored = try container.decode(Double.self, forKey: .stored)
             programs = try container.decode([[Int]].self, forKey: .programs)
+            programs = Array(programs.prefix(26)) + Array(repeating: [], count: max(0, 26 - programs.count))
             progNum = try container.decode(Int.self, forKey: .progNum)
-            let decoded = try container.decodeIfPresent([Double].self, forKey: .values) ?? [0, 0, 0, 0]
-            values = decoded.count == 4 ? decoded : [0, 0, 0, 0]
-            letterStore = try container.decodeIfPresent(Bool.self, forKey: .letterStore) ?? false
-            letterRecall = try container.decodeIfPresent(Bool.self, forKey: .letterRecall) ?? false
+            if !programs.indices.contains(progNum) { progNum = 0 }
+            customConversions = try container.decodeIfPresent([Conversion].self, forKey: .customConversions) ?? []
+            statistics = try container.decodeIfPresent(Statistics.self, forKey: .statistics) ?? Statistics()
+            let registers = try container.decodeIfPresent([Double].self, forKey: .numberedRegisters)
+            if let registers, registers.count == 10 { numberedRegisters = registers }
+            cashFlows = try container.decodeIfPresent([Double].self, forKey: .cashFlows) ?? []
+            let savedTiming = try container.decodeIfPresent(Bool.self, forKey: .tvmBegins)
+            tvmBegins = savedTiming ?? false
+            let financial = try container.decodeIfPresent([Double].self, forKey: .tvmRegisters)
+            if let financial, financial.count == 5 {
+                tvmRegisters = financial
+            } else if financial == nil && savedTiming != nil {
+                tvmRegisters = Array(numberedRegisters.prefix(5))
+            }
+            numberedMemoryAction = try container.decodeIfPresent(NumberedMemoryAction.self, forKey: .numberedMemoryAction)
             lift = try container.decodeIfPresent(Bool.self, forKey: .lift) ?? true
         }
 
@@ -70,7 +196,10 @@ public final class RPNCalculator: ObservableObject {
             try container.encode(y, forKey: .y)
             try container.encode(z, forKey: .z)
             try container.encode(t, forKey: .t)
+            try container.encode(lastX, forKey: .lastX)
             try container.encode(display, forKey: .display)
+            try container.encodeIfPresent(fixedDecimals, forKey: .fixedDecimals)
+            try container.encode(awaitingFixDigit, forKey: .awaitingFixDigit)
             try container.encode(editing, forKey: .editing)
             try container.encode(hasTypedMantissa, forKey: .hasTypedMantissa)
             try container.encode(fMode, forKey: .fMode)
@@ -80,9 +209,13 @@ public final class RPNCalculator: ObservableObject {
             try container.encode(stored, forKey: .stored)
             try container.encode(programs, forKey: .programs)
             try container.encode(progNum, forKey: .progNum)
-            try container.encode(values, forKey: .values)
-            try container.encode(letterStore, forKey: .letterStore)
-            try container.encode(letterRecall, forKey: .letterRecall)
+            try container.encode(customConversions, forKey: .customConversions)
+            try container.encode(numberedRegisters, forKey: .numberedRegisters)
+            try container.encode(tvmBegins, forKey: .tvmBegins)
+            try container.encode(tvmRegisters, forKey: .tvmRegisters)
+            try container.encode(cashFlows, forKey: .cashFlows)
+            try container.encode(statistics, forKey: .statistics)
+            try container.encodeIfPresent(numberedMemoryAction, forKey: .numberedMemoryAction)
             try container.encode(lift, forKey: .lift)
         }
     }
@@ -108,6 +241,19 @@ public final class RPNCalculator: ObservableObject {
     /// G then F arms the next program letter to run that many times. Tests can turn yielding off.
     public var yieldsRepeats = true
     private var repeatArmed = false
+    private var exponentPreview: Model?
+    private struct HoldCheckpoint {
+        let state: Model
+        let past: [Model]
+        let future: [Model]
+        let pastKeys: [Int]
+        let futureKeys: [Int]
+        let previousRecording: [Int]
+        let replayedKey: Int?
+        let repeatArmed: Bool
+    }
+    private var holdCheckpoint: HoldCheckpoint?
+    public var hasHoldCheckpoint: Bool { holdCheckpoint != nil }
     private var repeatGeneration = 0
 
     public init() {
@@ -117,11 +263,68 @@ public final class RPNCalculator: ObservableObject {
     }
 
     public func press(row: Int, column: Int) {
+        finishExponentPreview()
         if row >= 0 { cancelRepeat() }
         applyKey(row: row, column: column)
     }
 
-    private func applyKey(row: Int, column: Int) {
+    public func pushStopwatchResult(_ seconds: Double) {
+        finishExponentPreview()
+        cancelRepeat()
+        let before = state
+        finishEntry()
+        push()
+        setResult(seconds)
+        // Stopwatch input has no physical key to replay on the keypad.
+        recordHistory(from: before, code: -1)
+        model = state
+    }
+
+    public func beginHoldCheckpoint() {
+        guard holdCheckpoint == nil else { return }
+        cancelRepeat()
+        holdCheckpoint = HoldCheckpoint(state: state, past: past, future: future,
+                                        pastKeys: pastKeys, futureKeys: futureKeys,
+                                        previousRecording: previousRecording, replayedKey: replayedKey,
+                                        repeatArmed: repeatArmed)
+    }
+
+    public func finishHoldCheckpoint(cancelled: Bool) {
+        guard let checkpoint = holdCheckpoint else { return }
+        holdCheckpoint = nil
+        guard cancelled else { return }
+        cancelRepeat()
+        state = checkpoint.state
+        past = checkpoint.past
+        future = checkpoint.future
+        pastKeys = checkpoint.pastKeys
+        futureKeys = checkpoint.futureKeys
+        previousRecording = checkpoint.previousRecording
+        replayedKey = checkpoint.replayedKey
+        repeatArmed = checkpoint.repeatArmed
+        model = state
+    }
+
+    /// Show EEX while Enter is still held. Only release adds it to the undo tape.
+    public func beginExponentPreview() {
+        guard !state.awaitingFixDigit, !state.awaitingNumberedRegister, exponentPreview == nil else { return }
+        cancelRepeat()
+        exponentPreview = state
+        applyKey(row: Self.exponentKey / 5, column: Self.exponentKey % 5, tracksHistory: false)
+    }
+
+    public func finishExponentPreview(cancelled: Bool = false) {
+        guard let before = exponentPreview else { return }
+        exponentPreview = nil
+        if cancelled {
+            state = before
+            model = state
+        } else {
+            recordHistory(from: before, code: Self.exponentKey)
+        }
+    }
+
+    private func applyKey(row: Int, column: Int, tracksHistory: Bool = true) {
         let publish = !suppressPublish
         // Opening the stack is not a key. A running macro keeps going so the
         // stack can be watched. A real key, even one that only closes the
@@ -129,26 +332,104 @@ public final class RPNCalculator: ObservableObject {
         // A display tap opens the stack even while a macro is mid-play.
         // Keys of that macro must still run, so only a real key closes it.
         let stackGesture = row < 0 || (playDepth == 0 && state.fullscreen && row >= 0)
-        let armed = repeatArmed
+        let requested = column + row * 5
+        if state.awaitingFixDigit && !stackGesture && Self.fixChoiceLabel(for: requested) == nil { return }
+        if state.awaitingNumberedRegister && !stackGesture && Self.registerChoiceLabel(for: requested) == nil { return }
+        let armed = repeatArmed || (playDepth == 0 && state.fMode && state.gMode)
         repeatArmed = false
         let before = state
-        let requested = column + row * 5
-        let code = requested == Self.exponentKey && (state.fMode || state.gMode) ? 14 : requested
+        let code: Int
+        if (300...325).contains(requested) && armed && state.fMode && state.gMode {
+            code = requested + 60
+        } else if requested == Self.exponentKey && (state.fMode || state.gMode) {
+            code = 14
+        } else if requested == 5 && state.gMode && !state.fMode && playDepth == 0
+                    && !stackGesture {
+            // Record square root explicitly so old G × macros keep their original meaning.
+            code = Self.advancedFunctionKeys.lowerBound + 4
+        } else {
+            code = requested
+        }
         // A macro played while recording is stored as the call. Its own keys
         // run with playDepth > 0 and must not be copied into the new macro.
         // Opening the stack is not a key, so it must not be stored either.
-        if state.recMode && playDepth == 0 && row >= 0 {
+        if state.recMode && playDepth == 0 && row >= 0 && !(600...626).contains(code) {
             state.programs[state.progNum].append(code)
         }
+        let takesArgument = !stackGesture && (consumeFixArgument(code) || consumeNumberedMemoryArgument(code))
         if stackGesture {
             state.fullscreen.toggle()
-        } else if state.letterStore || state.letterRecall {
-            finishLetter(code)
+        } else if takesArgument {
+            // A digit used as an argument is not entered into X.
+        } else if code >= Self.customConversionBase {
+            let index = code - Self.customConversionBase
+            if state.customConversions.indices.contains(index) {
+                finishEntry()
+                clearAdvancedShifts()
+                let conversion = state.customConversions[index]
+                let value = state.x * conversion.scale + conversion.offset
+                if conversion.keepsInput { push() }
+                unOp(value)
+            }
+        } else if Self.catalogConstants.indices.contains(code - 500) {
+            clearAdvancedShifts()
+            constant(Self.catalogConstants[code - 500])
+        } else if (200...218).contains(code) {
+            clearAdvancedShifts()
+            fShift(code - 200)
+        } else if (220...238).contains(code) {
+            clearAdvancedShifts()
+            gShift(code - 220)
+        } else if (250...270).contains(code) {
+            clearAdvancedShifts()
+            primary(code - 250)
+        } else if (300...325).contains(code) {
+            clearAdvancedShifts()
+            playRecording(code - 300)
+        } else if (600...625).contains(code) {
+            clearAdvancedShifts()
+            if !state.recMode { startRecording(code - 600) }
+        } else if code == 626 {
+            clearAdvancedShifts()
+            if state.recMode {
+                while let last = state.programs[state.progNum].last, last == 4 || last == 9 {
+                    state.programs[state.progNum].removeLast()
+                }
+                stopRecording(trim: 0)
+            }
+        } else if (330...355).contains(code) {
+            clearAdvancedShifts()
+            if state.recMode { stopRecording() }
+            else { startRecording(code - 330) }
+        } else if (360...385).contains(code) {
+            clearAdvancedShifts()
+            repeatProgram(code - 360)
+        } else if Self.additionalFunctionKeys.contains(code) {
+            finishEntry()
+            clearAdvancedShifts()
+            additionalFunction(code)
+        } else if Self.tvmKeys.contains(code) {
+            finishEntry()
+            clearAdvancedShifts()
+            applyTVM(code - Self.tvmKeys.lowerBound)
+        } else if code == Self.emptyAssignmentKey {
+            clearAdvancedShifts()
+        } else if Self.advancedFunctionKeys.contains(code) || Self.assignableFunctionKeys.contains(code) || (116...126).contains(code) {
+            finishEntry()
+            clearAdvancedShifts()
+            advancedFunction(code - Self.advancedFunctionKeys.lowerBound)
+        } else if Self.advancedValueKeys.contains(code) {
+            finishEntry()
+            push()
+            state.x = Double(code - Self.advancedValueKeys.lowerBound + 1)
+            state.lift = true
+            clearAdvancedShifts()
+            updateDisplay()
         } else if state.fMode && state.gMode {
             if armed { fChord(code) }
             else { gChord(code) }
         } else if state.fMode {
-            let keep = code == 9 && !state.recMode
+            let keep = code == 9 && !state.recMode && playDepth > 0
             state.fMode = false
             if armed && (0...3).contains(code) {
                 repeatProgram(code)
@@ -168,21 +449,24 @@ public final class RPNCalculator: ObservableObject {
             if state.display == "NaN" {
                 state.x = 0
             }
-            // Showing or hiding the stack does not change the calculation.
-            if before != state && !isStackToggle(from: before, to: state) {
-                past.append(before)
-                pastKeys.append(code)
-                if past.count > tapeLimit {
-                    past.removeFirst()
-                    pastKeys.removeFirst()
-                }
-                future.removeAll()
-                futureKeys.removeAll()
-            }
+            if tracksHistory { recordHistory(from: before, code: code) }
             model = state
         } else if row < 0 {
             model = state
         }
+    }
+
+    private func recordHistory(from before: Model, code: Int) {
+        // Showing or hiding the stack does not change the calculation.
+        guard before != state, !isStackToggle(from: before, to: state) else { return }
+        past.append(before)
+        pastKeys.append(code)
+        if past.count > tapeLimit {
+            past.removeFirst()
+            pastKeys.removeFirst()
+        }
+        future.removeAll()
+        futureKeys.removeAll()
     }
 
     private func cancelRepeat() {
@@ -201,6 +485,7 @@ public final class RPNCalculator: ObservableObject {
     /// The stack view stays as the user currently has it.
     @discardableResult
     public func undo() -> Bool {
+        finishExponentPreview()
         cancelRepeat()
         guard let previous = past.popLast() else { return false }
         let key = pastKeys.popLast()
@@ -217,6 +502,7 @@ public final class RPNCalculator: ObservableObject {
     /// Puts back the keystroke most recently undone.
     @discardableResult
     public func redo() -> Bool {
+        finishExponentPreview()
         cancelRepeat()
         guard let next = future.popLast() else { return false }
         let key = futureKeys.popLast()
@@ -243,9 +529,19 @@ public final class RPNCalculator: ObservableObject {
         press(row: -1, column: 0)
     }
 
+    public func resetToFactoryDefaults() {
+        cancelRepeat()
+        repeatArmed = false
+        angleUnit = .radians
+        restore(Model())
+    }
+
     public func restore(_ snapshot: Model) {
+        holdCheckpoint = nil
+        exponentPreview = nil
         state = snapshot
-        state.x = parse(state.display)
+        // An error shows NaN while X stays 0. Parsing the caption would make the next operation NaN.
+        state.x = state.display == "NaN" ? 0 : parse(state.display)
         past.removeAll()
         future.removeAll()
         pastKeys.removeAll()
@@ -256,18 +552,409 @@ public final class RPNCalculator: ObservableObject {
     }
 
     public func readout(for register: Int) -> LCDReadout {
+        let value: Double
         switch register {
-        case 1:
-            return LCDRenderer.render(value: model.y, text: DoubleFormat.displayValue(model.y))
-        case 2:
-            return LCDRenderer.render(value: model.z, text: DoubleFormat.displayValue(model.z))
-        case 3:
-            return LCDRenderer.render(value: model.t, text: DoubleFormat.displayValue(model.t))
-        case 4:
-            return LCDRenderer.render(value: model.stored, text: DoubleFormat.displayValue(model.stored))
+        case 1: value = model.y
+        case 2: value = model.z
+        case 3: value = model.t
+        case 4: value = model.stored
         default:
-            return LCDRenderer.render(value: model.x, text: model.display)
+            if model.editing || model.display == "NaN" {
+                return LCDRenderer.render(value: model.x, text: model.display)
+            }
+            value = model.x
         }
+        if (1...4).contains(register) { return registerReadout(value) }
+        if let fixed = DoubleFormat.fixedValue(value, decimals: model.fixedDecimals) {
+            return LCDRenderer.render(value: value, text: fixed, allowScientificFallback: false)
+        }
+        return LCDRenderer.render(value: value, text: model.display)
+    }
+
+    public func registerReadout(_ value: Double) -> LCDReadout {
+        let fixed = DoubleFormat.fixedValue(value, decimals: model.fixedDecimals)
+        return LCDRenderer.render(value: value, text: fixed ?? DoubleFormat.displayValue(value),
+                                  allowScientificFallback: fixed == nil)
+    }
+
+    public func resetKeypadShifts() {
+        repeatArmed = false
+        clearAdvancedShifts()
+        model = state
+    }
+
+    private func clearAdvancedShifts() {
+        state.fMode = false
+        state.gMode = false
+    }
+
+    private func advancedFunction(_ index: Int) {
+        let x = state.x
+        switch index {
+        case 0: unOp(sinh(x))
+        case 1: unOp(cosh(x))
+        case 2: unOp(tanh(x))
+        case 3:
+            if x.isNaN || x < 0 || x.rounded(.towardZero) != x { unOp(.nan) }
+            else if x > 170 { unOp(.infinity) }
+            else { unOp((0..<Int(x)).reduce(1.0) { $0 * Double($1 + 1) }) }
+        case 4: unOp(sqrt(x))
+        case 5: unOp(abs(x))
+        case 6: unOp(log2(x))
+        case 7: unOp(x.rounded())
+        case 8: unOp(x - x.rounded(.towardZero))
+        case 9: unOp(x * (180 / Double.pi))
+        case 10: unOp(x * (Double.pi / 180))
+        case 11:
+            // Use the divisor's sign for a nonzero remainder.
+            let remainder = state.y.truncatingRemainder(dividingBy: x)
+            binOp(x.isFinite && remainder != 0 && remainder.sign != x.sign ? remainder + x : remainder)
+        case 12: unOp(log1p(x))
+        case 13: unOp(x * x)
+        case 14: unOp(expm1(x))
+        case 15: unOp(x.isNaN || x == 0 ? x : x < 0 ? -1 : 1)
+        case 16: unOp(1 / x)
+        case 17: unOp(asinh(x))
+        case 18: unOp(acosh(x))
+        case 19: unOp(atanh(x))
+        case 20:
+            pop()
+            setResult(state.x)
+        case 21: constant((1 + sqrt(5)) / 2)
+        case 22:
+            state.y = 0
+            state.z = 0
+            state.t = 0
+            state.statistics = Statistics()
+            setResult(0)
+            state.lift = false
+        case 23:
+            let validBase = x.isFinite && x > 0 && x != 1
+            binOp(validBase && state.y > 0 ? log(state.y) / log(x) : .nan)
+        case 24: unOp(state.y * (x / 100))
+        case 25: constant(state.lastX)
+        case 26: unOp((x - state.y) / state.y * 100)
+        case 27:
+            unOp(x <= 0 && x.rounded(.towardZero) == x ? .nan : tgamma(x))
+        case 28, 29:
+            binOp(commonDivisorOrMultiple(state.y, x, multiple: index == 29))
+        case 30: binOp(combinations(state.y, x))
+        case 31:
+            if x == 0 { binOp(.nan) }
+            else if state.y < 0 && abs(x.truncatingRemainder(dividingBy: 2)) == 1 {
+                binOp(-pow(-state.y, 1 / x))
+            } else { binOp(pow(state.y, 1 / x)) }
+        case 32:
+            let y = state.y
+            state.y = trigOutput(atan2(y, x))
+            unOp(hypot(x, y))
+        case 33:
+            let angle = state.y * angleUnit.radiansPerUnit
+            state.y = x * sin(angle)
+            unOp(x * cos(angle))
+        case 34:
+            if x == -1 { state.fixedDecimals = nil }
+            else if let places = Int(exactly: x), (0...6).contains(places) {
+                state.fixedDecimals = places
+            }
+        case 35:
+            state.awaitingFixDigit = true
+        case 36:
+            state.fixedDecimals = nil
+        case 37: state.numberedMemoryAction = .store
+        case 38: state.numberedMemoryAction = .recall
+        case 39: unOp(x * 1.8 + 32)
+        case 40: unOp((x - 32) / 1.8)
+        case 41: unOp(x * 0.3048)
+        case 42: unOp(x / 0.3048)
+        case 43: unOp(x * 2.54)
+        case 44: unOp(x / 2.54)
+        case 45: unOp(x * 1.609344)
+        case 46: unOp(x / 1.609344)
+        case 47: binOp(state.y * (x / 100))
+        case 48: binOp(state.y * (1 + x / 100))
+        case 49: unOp(x * 0.45359237)
+        case 50: unOp(x / 0.45359237)
+        case 51, 53: binOp(x.isFinite && x > 0 ? state.y * x : .nan)
+        case 52, 54: binOp(x.isFinite && x > 0 ? state.y / x : .nan)
+        case 55: unOp(x * 236.5882365)
+        case 56: unOp(x / 236.5882365)
+        case 69: binOp(pow(state.y, x))
+        case 70: unOp(cbrt(x))
+        case 71: unOp(x * x * x)
+        case 72: unOp(exp2(x))
+        case 73:
+            push()
+            (state.y, state.z) = (state.z, state.y)
+            setResult(x)
+        case 75: unOp(x * (10.0 / 9))
+        case 76: unOp(x * (9.0 / 10))
+        case 77: unOp(x * (200 / Double.pi))
+        case 78: unOp(x * (Double.pi / 200))
+        case 79, 80:
+            var stats = state.statistics
+            if stats.accumulate(x: x, y: state.y, direction: index == 79 ? 1 : -1),
+               stats.registers.allSatisfy(\.isFinite),
+               [stats.meanX, stats.meanY, stats.spreadX, stats.spreadY, stats.cross].allSatisfy(\.isFinite) {
+                state.statistics = stats
+                unOp(Double(stats.count))
+            } else {
+                unOp(.nan)
+            }
+        case 81:
+            let stats = state.statistics
+            if stats.count == 0 { unOp(.nan) }
+            else { statisticsResult(x: stats.meanX, y: stats.meanY) }
+        case 82:
+            let stats = state.statistics
+            if stats.count < 2 { unOp(.nan) }
+            else {
+                let degrees = Double(stats.count - 1)
+                statisticsResult(x: sqrt(max(0, stats.spreadX) / degrees),
+                                 y: sqrt(max(0, stats.spreadY) / degrees))
+            }
+        case 83:
+            state.statistics = Statistics()
+        case 84:
+            let stats = state.statistics
+            guard stats.count >= 2, stats.spreadX > 0, stats.spreadY > 0 else { unOp(.nan); return }
+            unOp(min(1, max(-1, stats.cross / sqrt(stats.spreadX) / sqrt(stats.spreadY))))
+        case 85:
+            let stats = state.statistics
+            guard stats.count >= 2, stats.spreadX > 0 else { unOp(.nan); return }
+            let slope = stats.cross / stats.spreadX
+            statisticsResult(x: stats.meanY - slope * stats.meanX, y: slope)
+        default: break
+        }
+    }
+
+    private func statisticsResult(x: Double, y: Double) {
+        state.lastX = state.x
+        push()
+        push()
+        state.y = y
+        setResult(x)
+    }
+
+    private func additionalFunction(_ code: Int) {
+        let x = state.x, y = state.y
+        switch code {
+        case 143: unOp(y == 0 ? .nan : x / y * 100)
+        case 144:
+            guard let (balance, principal, interest) = FinancialMath.amortize(
+                registers: state.tvmRegisters, payments: x, begins: state.tvmBegins
+            ) else { unOp(.nan); return }
+            state.lastX = x
+            push()
+            push()
+            state.y = principal
+            state.z = interest
+            setResult(balance)
+        case 145...147:
+            guard let (expense, remaining) = FinancialMath.depreciation(
+                method: code - 145, cost: state.t, salvage: state.z, life: y, year: x,
+                factor: state.tvmRegisters[1]
+            ) else { unOp(.nan); return }
+            state.lastX = x
+            state.y = remaining
+            state.z = state.t
+            setResult(expense)
+        case 148: binOp(FinancialMath.dateAdd(y, x))
+        case 149: binOp(FinancialMath.dateDifference(y, x))
+        case 150:
+            guard x.isFinite, state.cashFlows.count < FinancialMath.cashFlowLimit else { unOp(.nan); return }
+            state.cashFlows.append(x)
+            state.lift = false
+        case 151:
+            guard let index = Int(exactly: x), state.cashFlows.indices.contains(index) else { unOp(.nan); return }
+            unOp(state.cashFlows[index])
+        case 152: state.cashFlows.removeAll()
+        case 153: constant(Double(state.cashFlows.count))
+        case 154: constant(state.cashFlows.popLast() ?? .nan)
+        case 155: unOp(FinancialMath.npv(state.cashFlows, percent: x))
+        case 156: constant(FinancialMath.irr(state.cashFlows))
+        case 157, 158:
+            let registers = state.tvmRegisters
+            guard let bond = FinancialMath.Bond(settlement: y, maturity: x, annualCoupon: registers[3]) else {
+                unOp(.nan); return
+            }
+            if code == 157 {
+                let price = bond.cleanPrice(rate: registers[1] / 200)
+                guard price.isFinite else { unOp(.nan); return }
+                state.lastX = x
+                state.y = bond.accrued
+                setResult(price)
+            } else {
+                binOp(bond.yield(price: registers[2]))
+            }
+        case 159:
+            let n = state.tvmRegisters[0], rate = state.tvmRegisters[1] / 100
+            let interest = state.tvmRegisters[2] * rate * n
+            constant(n >= 0 && interest.isFinite ? interest : .nan)
+        case 160:
+            let stats = state.statistics
+            constant(stats.sumX == 0 ? .nan : stats.sumXY / stats.sumX)
+        case 161:
+            guard x.isFinite, y.isFinite, x >= 0, y >= x,
+                  x.rounded(.towardZero) == x, y.rounded(.towardZero) == y else { binOp(.nan); return }
+            guard x < 171 else { binOp(.infinity); return }
+            binOp((0..<Int(x)).reduce(1) { $0 * (y - Double($1)) })
+        case 162, 163: unOp(Self.sexagesimal(x, toPacked: code == 162))
+        case 164:
+            let stats = state.statistics
+            guard stats.count >= 2, stats.spreadX > 0 else { unOp(.nan); return }
+            let estimate = stats.meanY + (x - stats.meanX) * (stats.cross / stats.spreadX)
+            let r = stats.spreadY > 0 ? min(1, max(-1, stats.cross / sqrt(stats.spreadX) / sqrt(stats.spreadY))) : .nan
+            state.lastX = x
+            push()
+            state.y = r
+            setResult(estimate)
+        case 165: binOp(x == 0 ? .nan : (y / x).rounded(.towardZero))
+        case 166: unOp(x < 0 ? .nan : sqrt(x).rounded(.down))
+        case 167:
+            guard y.isFinite, let count = Int(exactly: x),
+                  count > 0, count <= FinancialMath.cashFlowLimit - state.cashFlows.count else { unOp(.nan); return }
+            state.cashFlows.append(contentsOf: repeatElement(y, count: count))
+            binOp(y)
+        default: break
+        }
+    }
+
+    private static func sexagesimal(_ value: Double, toPacked: Bool) -> Double {
+        guard value.isFinite else { return .nan }
+        let magnitude = abs(value), whole = magnitude.rounded(.down)
+        let result: Double
+        if toPacked {
+            let totalSeconds = ((magnitude - whole) * 3_600 * 1e8).rounded() / 1e8
+            if totalSeconds >= 3_600 { result = whole + 1 }
+            else {
+                let minutes = (totalSeconds / 60).rounded(.down)
+                result = whole + minutes / 100 + (totalSeconds - minutes * 60) / 10_000
+            }
+        } else {
+            let packedMinutes = (magnitude - whole) * 100
+            let minutes = (packedMinutes + 1e-10).rounded(.down)
+            let seconds = max(0, packedMinutes - minutes) * 100
+            guard minutes < 60, seconds < 60 - 1e-8 else { return .nan }
+            result = whole + minutes / 60 + seconds / 3_600
+        }
+        return value.sign == .minus ? -result : result
+    }
+
+    private func applyTVM(_ operation: Int) {
+        switch operation {
+        case 0...4:
+            state.tvmRegisters[operation] = state.x
+            state.lift = false
+        case 5...9:
+            guard let variable = TimeValueOfMoney.Variable(rawValue: operation - 5) else { return }
+            let value = TimeValueOfMoney.solve(variable, registers: state.tvmRegisters, begins: state.tvmBegins)
+            if let value { state.tvmRegisters[variable.rawValue] = value }
+            push()
+            setResult(value ?? .nan)
+        case 10:
+            state.tvmBegins.toggle()
+            push()
+            setResult(state.tvmBegins ? 1 : 0)
+        case 11:
+            for register in 0..<5 { state.tvmRegisters[register] = 0 }
+            state.tvmBegins = false
+        case 12:
+            state.numberedMemoryAction = .tvmRecall
+        default: break
+        }
+    }
+
+    private func consumeNumberedMemoryArgument(_ code: Int) -> Bool {
+        guard let action = state.numberedMemoryAction else { return false }
+        if action == .tvmRecall && (code == 4 || code == 9) { return false }
+        let register: Int?
+        switch code {
+        case 130...139 where action == .tvmRecall: register = (code - 130) % 5
+        case 16: register = 0
+        case 11...13: register = code - 10
+        case 6...8: register = code - 2
+        case 1...3: register = code + 6
+        default: register = nil
+        }
+        guard let register else {
+            state.numberedMemoryAction = nil
+            return false
+        }
+        // Digits past FV are not TVM registers. Leave the prompt up and do not type them.
+        if action == .tvmRecall && !state.tvmRegisters.indices.contains(register) { return true }
+        state.numberedMemoryAction = nil
+
+        switch action {
+        case .store:
+            state.numberedRegisters[register] = state.x
+            state.lift = false
+        case .recall:
+            constant(state.numberedRegisters[register])
+        case .tvmRecall:
+            clearAdvancedShifts()
+            constant(state.tvmRegisters[register])
+        }
+        return true
+    }
+
+    public static func fixChoiceLabel(for code: Int) -> String? {
+        switch code {
+        case 16: "0"
+        case 11...13: String(code - 10)
+        case 6...8: String(code - 2)
+        case 1...3: String(code + 6)
+        case 17: "ALL"
+        default: nil
+        }
+    }
+
+    /// Digits that finish a numbered store or recall. TVM recall uses 0–4.
+    public static func registerChoiceLabel(for code: Int, tvm: Bool = false) -> String? {
+        guard let label = fixChoiceLabel(for: code), label != "ALL" else { return nil }
+        if tvm, let digit = Int(label), digit > 4 { return nil }
+        return label
+    }
+
+    private func consumeFixArgument(_ code: Int) -> Bool {
+        guard state.awaitingFixDigit, let label = Self.fixChoiceLabel(for: code) else { return false }
+        state.awaitingFixDigit = false
+        state.fixedDecimals = Int(label).flatMap { $0 <= 7 ? $0 : nil }
+        return true
+    }
+
+    private func combinations(_ n: Double, _ r: Double) -> Double {
+        guard n.isFinite, r.isFinite, n.rounded(.towardZero) == n,
+              r.rounded(.towardZero) == r, r >= 0, r <= n,
+              n <= Double(Int.max), r <= Double(Int.max) else { return .nan }
+        let count = Int(min(r, n - r))
+        if count == 0 { return 1 }
+        let total = Int(n)
+        var result = Decimal(1)
+        for i in 1...count {
+            var factor = Decimal(total - count + i)
+            var multiplied = Decimal()
+            guard NSDecimalMultiply(&multiplied, &result, &factor, .plain) == .noError else { return .infinity }
+            var divisor = Decimal(i)
+            var divided = Decimal()
+            guard NSDecimalDivide(&divided, &multiplied, &divisor, .plain) == .noError else { return .infinity }
+            result = divided
+        }
+        let value = NSDecimalNumber(decimal: result).doubleValue
+        return value.isFinite ? value : .infinity
+    }
+
+    private func commonDivisorOrMultiple(_ y: Double, _ x: Double, multiple: Bool) -> Double {
+        guard x.isFinite, y.isFinite, x.rounded(.towardZero) == x, y.rounded(.towardZero) == y else {
+            return .nan
+        }
+        var a = abs(y)
+        var b = abs(x)
+        while b != 0 {
+            (a, b) = (b, a.truncatingRemainder(dividingBy: b))
+        }
+        if !multiple { return a }
+        return a == 0 ? 0 : (abs(y) / a) * abs(x)
     }
 
     private func primary(_ key: Int) {
@@ -318,6 +1005,14 @@ public final class RPNCalculator: ObservableObject {
         }
     }
 
+    private var trigInput: Double {
+        state.x * angleUnit.radiansPerUnit
+    }
+
+    private func trigOutput(_ radians: Double) -> Double {
+        radians / angleUnit.radiansPerUnit
+    }
+
     private func fShift(_ key: Int) {
         switch key {
         case 0:
@@ -344,11 +1039,11 @@ public final class RPNCalculator: ObservableObject {
         case 10:
             constant(randomSource())
         case 11:
-            unOp(sin(state.x))
+            unOp(sin(trigInput))
         case 12:
-            unOp(cos(state.x))
+            unOp(cos(trigInput))
         case 13:
-            unOp(tan(state.x))
+            unOp(tan(trigInput))
         case 14, 19:
             state.x = 0
             updateDisplay()
@@ -405,11 +1100,11 @@ public final class RPNCalculator: ObservableObject {
         case 10:
             unOp(abs(state.x))
         case 11:
-            unOp(asin(state.x))
+            unOp(trigOutput(asin(state.x)))
         case 12:
-            unOp(acos(state.x))
+            unOp(trigOutput(acos(state.x)))
         case 13:
-            unOp(atan(state.x))
+            unOp(trigOutput(atan(state.x)))
         case 14, 19:
             delete()
         case 15:
@@ -429,9 +1124,16 @@ public final class RPNCalculator: ObservableObject {
         }
     }
 
-    /// F is the active shift. A letter repeats, ST waits for a letter, and G leaves both lights on.
+    /// F is the active shift, and a macro key repeats the program.
     private func fChord(_ code: Int) {
-        // G F G switches to recall without invoking the F G recording stop.
+        if playDepth == 0 {
+            if code == 4 { state.fMode = false; return }
+            if code == 9 { state.gMode = false; return }
+            clearAdvancedShifts()
+            if (0...3).contains(code) { repeatProgram(code) }
+            return
+        }
+        // Preserve the behavior of stored raw keystrokes.
         if code == 9 { return }
         if code == 4 {
             state.fMode = false
@@ -442,17 +1144,12 @@ public final class RPNCalculator: ObservableObject {
         state.gMode = false
         if (0...3).contains(code) {
             repeatProgram(code)
-        } else if code == 15 {
-            state.letterStore = true
-            state.fMode = true
-            state.gMode = true
-            finishEntry()
-        } else {
+        } else if code != 15 {
             fShift(code)
         }
     }
 
-    /// G is the active shift. RC waits for a letter, and F leaves both lights on with repeat armed.
+    /// G is the active shift, and F arms macro repeat.
     private func gChord(_ code: Int) {
         if code == 4 {
             repeatArmed = true
@@ -465,37 +1162,7 @@ public final class RPNCalculator: ObservableObject {
         }
         state.fMode = false
         state.gMode = false
-        if code == 15 {
-            state.letterRecall = true
-            state.fMode = true
-            state.gMode = true
-            finishEntry()
-        } else {
-            gShift(code)
-        }
-    }
-
-    /// A letter picks A–D. Store treats any other key as if G was never pressed. Recall ignores that key.
-    private func finishLetter(_ code: Int) {
-        let letter = (0...3).contains(code) ? code : -1
-        let storing = state.letterStore
-        state.letterStore = false
-        state.letterRecall = false
-        state.fMode = false
-        state.gMode = false
-        if storing {
-            finishEntry()
-            state.lift = false
-            if letter >= 0 {
-                state.values[letter] = state.x
-            } else {
-                state.stored = state.x
-                primary(code)
-            }
-        } else if letter >= 0 {
-            finishEntry()
-            constant(state.values[letter])
-        }
+        if code != 15 { gShift(code) }
     }
 
     private func startRecording(_ program: Int) {
@@ -506,12 +1173,8 @@ public final class RPNCalculator: ObservableObject {
         state.programs[program] = []
     }
 
-    private func stopRecording() {
-        if state.programs[state.progNum].count >= 2 {
-            state.programs[state.progNum].removeLast(2)
-        } else {
-            state.programs[state.progNum] = []
-        }
+    private func stopRecording(trim: Int = 2) {
+        state.programs[state.progNum].removeLast(min(trim, state.programs[state.progNum].count))
         state.recMode = false
     }
 
@@ -607,7 +1270,7 @@ public final class RPNCalculator: ObservableObject {
             var recorded = keys
             if recorded.count >= 2,
                recorded[recorded.count - 2] == 4,
-               recorded[recorded.count - 1] == program {
+               [program, 300 + program].contains(recorded[recorded.count - 1]) {
                 recorded.removeLast(2)
             }
             recorded.append(contentsOf: previousRecording)
@@ -738,7 +1401,7 @@ public final class RPNCalculator: ObservableObject {
         state.hasTypedMantissa = true
         if state.display == "0" { state.display = "" }
         if state.display == "-0" { state.display = "-" }
-        if displayLength() < 7 {
+        if displayLength() < LCDReadout.cellCount {
             state.display.append(character)
             updateValue()
         }
@@ -803,6 +1466,11 @@ public final class RPNCalculator: ObservableObject {
     }
 
     private func unOp(_ value: Double) {
+        state.lastX = state.x
+        setResult(value)
+    }
+
+    private func setResult(_ value: Double) {
         state.x = value
         state.editing = false
         state.lift = true
@@ -810,9 +1478,31 @@ public final class RPNCalculator: ObservableObject {
     }
 
     private func binOp(_ value: Double) {
+        state.lastX = state.x
         pop()
-        unOp(value)
+        setResult(value)
     }
+
+    // Codes 500 onward are stable and shared with the web engine.
+    private static let catalogConstants: [Double] = [
+        2 * Double.pi,
+        0.5772156649015329,
+        149597870700,
+        6.957e8,
+        6.3781e6,
+        9.1093837139e-31,
+        1.67262192595e-27,
+        1.66053906892e-27,
+        1.602176634e-19,
+        2.0678338484619295e-15,
+        7.748091729863649e-5,
+        96485.33212331001,
+        299792458,
+        6.02214076e23,
+        6.62607015e-34,
+        1.380649e-23,
+        8.31446261815324
+    ]
 
     private func constant(_ value: Double) {
         if state.editing {

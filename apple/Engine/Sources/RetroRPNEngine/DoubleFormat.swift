@@ -2,8 +2,18 @@ import Foundation
 
 /// Number formatting that matches the Wear app: Java `Double.toString` for ordinary
 /// results, and `DecimalFormat("0.0####E0")` when a value has to be forced into
-/// scientific notation to fit the seven-digit LCD.
+/// scientific notation to fit the eight-digit LCD.
 enum DoubleFormat {
+    static func fixedValue(_ value: Double, decimals: Int?) -> String? {
+        guard value.isFinite, let decimals, (0...9).contains(decimals),
+              abs(value) < 100_000_000 else { return nil }
+        for places in stride(from: min(decimals, LCDReadout.cellCount - 1), through: 0, by: -1) {
+            let text = String(format: "%.*f", places, value == 0 ? 0 : value)
+            if text.count <= (LCDReadout.cellCount + (places == 0 ? 0 : 1)) { return text }
+        }
+        return nil
+    }
+
     static func displayValue(_ value: Double) -> String {
         if value.isNaN { return "NaN" }
         if value == .infinity { return "Infinity" }
@@ -24,7 +34,7 @@ enum DoubleFormat {
         }
         let negative = value < 0
         let (digits, exponent) = significand(String(abs(value)))
-        let body = (exponent < -3 || exponent >= 7)
+        let body = (exponent < -3 || exponent >= LCDReadout.cellCount)
             ? formatScientific(digits: digits, exponent: exponent)
             : formatPlain(digits: digits, exponent: exponent)
         return negative ? "-" + body : body

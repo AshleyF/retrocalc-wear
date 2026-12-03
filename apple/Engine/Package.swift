@@ -14,7 +14,8 @@ let package = Package(
         .target(name: "RetroRPNEngine"),
         .testTarget(
             name: "RetroRPNEngineTests",
-            dependencies: ["RetroRPNEngine"]
+            dependencies: ["RetroRPNEngine"],
+            resources: [.copy("Fixtures")]
         ),
     ]
 )

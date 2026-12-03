@@ -104,7 +104,7 @@ def android_vector(width, height, layers):
     )
 
 
-def write_vector(name, width, height, layers, *, web_vector=None):
+def write_vector(name, width, height, layers, *, web_vector=None, wear=True):
     vector = svg(width, height, layers)
     if name != "dot_none":
         (WEB / f"{name}.svg").write_text(web_vector if web_vector is not None else vector)
@@ -117,14 +117,16 @@ def write_vector(name, width, height, layers, *, web_vector=None):
             "properties": {"preserves-vector-representation": True},
         }
         (imageset / "Contents.json").write_text(json.dumps(contents, indent=2) + "\n")
-    (WEAR / f"{name}.xml").write_text(android_vector(width, height, layers))
+    if wear:
+        (WEAR / f"{name}.xml").write_text(android_vector(width, height, layers))
 
 
-def write_lcd(name, width, height, shapes, *, background=True, ink=False):
+def write_lcd(name, width, height, shapes, *, background=True, ink=False, wear=True,
+              glow=True, lcd_inactive=INACTIVE):
     plate = f"M0 0H{width}V{height}H0Z"
     layers = [(plate, LCD, 1, 0)] if background else []
-    layers.extend((path, ACTIVE if active else INACTIVE, 1, 0) for path, active in shapes)
-    write_vector(name, width, height, layers)
+    layers.extend((path, ACTIVE if active else lcd_inactive, 1, 0) for path, active in shapes)
+    write_vector(name, width, height, layers, wear=wear)
     if ink:
         layers = [(path, INK, 0.965 if active else 0.031, 0) for path, active in shapes]
         (WEB / "ink" / f"{name}.svg").write_text(svg(width, height, layers))
@@ -133,24 +135,39 @@ def write_lcd(name, width, height, shapes, *, background=True, ink=False):
     layers.extend((path, LED_INACTIVE, 1, 0) for path, active in shapes if not active)
     active_paths = [path for path, active in shapes if active]
     blur = 1.2 if width == 35 else 0.55
-    web_vector = led_web_svg(width, height, layers, active_paths, blur)
-
-    # Asset catalogs and Android vectors use translucent outlines for the halo.
-    for scale, opacity in [(4.5, 0.018), (3.2, 0.035), (2.1, 0.075), (1.15, 0.14)]:
-        layers.extend((path, LED_ACTIVE, opacity, round(scale * blur, 2)) for path in active_paths)
+    web_vector = led_web_svg(width, height, layers, active_paths, blur) if glow else None
+    if glow:
+        # Asset catalogs and Android vectors use translucent outlines for the halo.
+        for scale, opacity in [(4.5, 0.018), (3.2, 0.035), (2.1, 0.075), (1.15, 0.14)]:
+            layers.extend((path, LED_ACTIVE, opacity, round(scale * blur, 2)) for path in active_paths)
     layers.extend((path, LED_ACTIVE, 1, 0) for path in active_paths)
-    write_vector("led_" + name, width, height, layers, web_vector=web_vector)
+    write_vector("led_" + name, width, height, layers, web_vector=web_vector, wear=wear)
 
 
 def main():
     for name, active_segments in GLYPHS.items():
         shapes = [(path, segment in active_segments) for segment, path in SEGMENTS.items()]
         write_lcd(name, 35, 53, shapes, ink=True)
+        if active_segments:
+            write_lcd(
+                "active_" + name, 35, 53,
+                [(path, True) for path, active in shapes if active],
+                background=False, wear=False, glow=False,
+            )
+    write_lcd("ghost_segments", 35, 53, [(path, False) for path in SEGMENTS.values()],
+              background=False, wear=False, lcd_inactive="#697464")
+    write_lcd("active_dot", 10, 8, [(DOT, True)], background=False, wear=False, glow=False)
     write_lcd("dot", 10, 8, [(DOT, True)], background=False, ink=True)
     write_lcd("dot_none", 10, 8, [(DOT, False)], background=False)
     for name, (size, path) in MARKS.items():
         write_lcd(name, size, size, [(path, True)])
         write_lcd(name + "_none", size, size, [(path, False)])
+        write_lcd("active_" + name, size, size, [(path, True)], background=False, wear=False, glow=False)
+
+    h = "M2.8 1H5V4.7Q5.9 3.6 7.2 3.6 9.3 3.6 9.3 6V10.7H7.1V6.6Q7.1 5.5 6.2 5.5 5 5.5 5 7V10.7H2.8Z"
+    write_lcd("sym_h", 12, 12, [(h, True)], wear=False)
+    write_lcd("sym_h_none", 12, 12, [(h, False)], wear=False)
+    write_lcd("active_sym_h", 12, 12, [(h, True)], background=False, wear=False, glow=False)
 
     resources = [*GLYPHS, "dot", "dot_none"]
     for name in MARKS:

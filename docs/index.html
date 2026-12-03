@@ -4,21 +4,32 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>RetroRPN</title>
+  <meta name="retrorpn-version" content="2.0">
   <link id="favicon" rel="icon" type="image/png" sizes="64x64" href="favicon-led.png">
   <meta name="description" content="RetroRPN, the Apple Watch calculator.">
-  <link rel="stylesheet" href="styles.css">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.css">
-  <script src="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.js"></script>
+  <link rel="stylesheet" href="styles.css?v=printed-key-notes">
+  <link rel="stylesheet" href="vendor/katex/katex.min.css">
+  <script src="vendor/katex/katex.min.js"></script>
 </head>
 <body>
   <main class="stage">
     <div class="watch-column">
       <div class="watch-slot">
+        <div class="simulator-nav" id="practice-controls" hidden>
+          <button class="manual-link" id="resume-calculator" type="button" hidden>Return to calculator</button>
+        </div>
         <div class="watch-wrap">
           <div id="watch" class="watch" aria-label="RetroRPN watch"></div>
           <div class="crown" id="crown" aria-hidden="true"></div>
         </div>
       </div>
+      <nav class="mobile-panels" aria-label="Calculator panels">
+        <button type="button" data-panel="registers" aria-pressed="true" aria-controls="state">Registers</button>
+        <button type="button" data-panel="practice" aria-pressed="false" aria-controls="problems">Practice</button>
+        <span class="mobile-practice-status">
+          <button type="button" id="resume-compact" hidden>End practice</button>
+        </span>
+      </nav>
       <section id="state" aria-label="Calculator state"></section>
     </div>
     <section id="problems" class="problems" aria-label="Sample problems"></section>
@@ -28,6 +39,8 @@
     <a class="store" href="https://apps.apple.com/us/app/retrorpn/id6831840280" target="_blank" rel="noopener">
       <img src="app-store-badge.svg" alt="Download on the App Store" width="120" height="40">
     </a>
+    <a href="manual.html">Manual</a>
+    <a href="whats-new.html">What’s new in 2.0</a>
     <a href="https://youtu.be/5WWNchEir8g?si=yQX4TMS3beXQs51Z" target="_blank" rel="noopener">Watch on YouTube</a>
     <a class="github" href="https://github.com/ashleyf/retrocalc-wear/issues" aria-label="GitHub">
       <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -35,8 +48,14 @@
       </svg>
     </a>
   </footer>
-  <script src="engine.js"></script>
+  <script src="engine.js?v=numbered-register-input"></script>
   <script src="portrait.js"></script>
-  <script src="app.js"></script>
+  <script src="conversion-units.js?v=conversion-category-order"></script>
+  <script src="conversion-editor.js?v=exact-temperature"></script>
+  <script src="keypad-layouts.js?v=financial-percent"></script>
+  <script src="outpost-credits.js"></script>
+  <script src="outpost.js?v=stopwatch-instructions"></script>
+  <script src="practice-examples.js?v=paired-statistics"></script>
+  <script src="app.js?v=financial-percent"></script>
 </body>
 </html>
