@@ -20,7 +20,7 @@ struct KeySpec: Identifiable, Equatable {
 
     let code: Int
     let title: String
-    let fLabel: String
+    var fLabel: String
     let gLabel: String
     let role: Role
     /// Trig labels sit together, as `sin` plus a blue inverse.
@@ -38,6 +38,7 @@ struct KeySpec: Identifiable, Equatable {
     var customMacro = false
     var customStoreCue = false
     var customStoreCueOnRight = false
+    var showsChordCue = true
     var customized = false
     /// H and G+H legends drawn on the key face when the rail is not squished.
     var hLabel = ""
@@ -325,7 +326,6 @@ struct KeypadView: View, Equatable {
     @Binding var mode: KeypadMode
     var pages: [KeypadPage]
     var usesLed: Bool
-    private var advancedMode: Bool { pageConfig(mode).hasH }
 
     private var modes: [KeypadMode] { pages.map(\.mode) }
     private func pageIndex(_ page: KeypadMode) -> Int { modes.firstIndex(of: page) ?? 0 }
@@ -601,10 +601,13 @@ struct KeypadView: View, Equatable {
         return zip(numberRows, rail).map { keys, shift in
             let row = leftHanded ? [shift] + keys.dropFirst() + [keys[0]] : keys + [shift]
             return row.map { key in
-                if !showsMacroCues && (key.code == 4 || key.code == 9) {
-                    return withFaceH(KeySpec(code: key.code, title: key.title,
-                                             fLabel: key.code == 9 && recording ? "■" : "", gLabel: "",
-                                             role: key.role, tight: false), page: page, units: keypadUnits)
+                if key.code == 4 || key.code == 9 {
+                    var shift = key
+                    if !showsMacroCues {
+                        shift.fLabel = key.code == 9 && config.hasG && recording ? "■" : ""
+                    }
+                    shift.showsChordCue = config.hasG && config.hasF
+                    return shift
                 }
                 if let custom = assignments[KeypadDefinitions.key(page, key.code)] {
                     let macro = pageConfig(page).hasG || pageConfig(page).hasF ? custom["Macro"] : nil
@@ -633,8 +636,8 @@ struct KeypadView: View, Equatable {
                 }
                 if page == .conversions, let entry = Keypad.conversions.first(where: { $0.code == key.code }) {
                     let pair = KeypadDefinitions.editorDefaults(page, entry.code)
-                    let g = KeypadDefinitions.legend(pair["G"], conversions: conversions, assignments: pair, slot: "G", keypadUnits: keypadUnits)
-                    let f = KeypadDefinitions.legend(pair["F"], conversions: conversions, assignments: pair, slot: "F", keypadUnits: keypadUnits)
+                    let g = KeypadDefinitions.legend(config.hasG ? pair["G"] : nil, conversions: conversions, assignments: pair, slot: "G", keypadUnits: keypadUnits)
+                    let f = KeypadDefinitions.legend(config.hasF ? pair["F"] : nil, conversions: conversions, assignments: pair, slot: "F", keypadUnits: keypadUnits)
                     return withFaceH(oriented(KeySpec(code: key.code, title: key.title, fLabel: g, gLabel: f,
                                             role: key.role, tight: false, legendAnchor: key.legendAnchor)), page: page, units: keypadUnits)
                 }
@@ -790,7 +793,7 @@ struct KeypadView: View, Equatable {
             else { appearance }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(shifted.map { $0.label.isEmpty ? "\(spec.title), no shifted action" : $0.label } ?? advancedAccessibilityLabel(for: spec))
+        .accessibilityLabel(shifted.map { $0.label.isEmpty ? "\(spec.title), no shifted action" : $0.label } ?? accessibilityLabel(for: spec, page: page))
         .accessibilityValue(spec.role == .h ? (hArmed ? "On" : "Off") : "")
         .accessibilityAddTraits(.isButton)
         .accessibilityAction {
@@ -810,13 +813,26 @@ struct KeypadView: View, Equatable {
         .position(x: frame.midX, y: frame.midY)
     }
 
-    private func advancedAccessibilityLabel(for spec: KeySpec) -> String {
+    private func accessibilityLabel(for spec: KeySpec, page: KeypadMode) -> String {
         if spec.fLabel == "Δ" && spec.gLabel == "%" {
             return "zero, g percent change, f percent"
         }
-        guard advancedMode else { return spec.accessibilityText }
-        if spec.role == .h { return spec.accessibilityText + ", f fixed decimals" }
-        if spec.role == .enter { return spec.accessibilityText + ", h clear stack" }
+        let config = pageConfig(page)
+        if spec.role == .h { return spec.accessibilityText + (config.hasF ? ", f fixed decimals" : "") }
+        if spec.role == .enter, !spec.customized {
+            return ["enter", config.hasG ? "g clear x" : nil, config.hasF ? "f delete" : nil,
+                    config.hasH ? "h clear stack" : nil].compactMap { $0 }.joined(separator: ", ")
+        }
+        if spec.code == 15, !spec.customized {
+            return ["plus", config.hasG ? "g store" : nil, config.hasF ? "f recall" : nil,
+                    config.hasG || config.hasF ? "hold while shifted for numbered storage" : nil]
+                .compactMap { $0 }.joined(separator: ", ")
+        }
+        if spec.code == 4 { return spec.fLabel.isEmpty ? "g" : spec.showsChordCue ? "g, play, iterate" : "g, play" }
+        if spec.code == 9 {
+            if spec.fLabel == "■" { return "f, stop" }
+            return spec.fLabel.isEmpty ? "f" : spec.showsChordCue ? "f, record, stop" : "f, record"
+        }
         return spec.accessibilityText
     }
 
@@ -1324,6 +1340,7 @@ private struct CalcKey: View, Equatable {
             tight: spec.tight,
             macroLetter: classicMacroLetter,
             numberedMemoryCue: spec.customStoreCue || (!spec.customized && spec.code == 15 && (spec.fLabel == "ST" || spec.gLabel == "RC")),
+            showsChordCue: spec.showsChordCue,
             memoryCueOnRight: spec.customStoreCueOnRight,
             spacing: inward ? 1.2 : conversionLegend ? 2 : nil,
             anchor: spec.legendAnchor,
@@ -1597,6 +1614,7 @@ private struct ShiftLabels: View {
     let tight: Bool
     var macroLetter = false
     var numberedMemoryCue = false
+    var showsChordCue = true
     var memoryCueOnRight = false
     var spacing: CGFloat?
     var anchor: KeySpec.LegendAnchor = .center
@@ -1625,9 +1643,9 @@ private struct ShiftLabels: View {
     @ViewBuilder
     private func marks(horizontalScale: CGFloat) -> some View {
         if fLabel == "▶" {
-            MacroCues(kind: .play, size: size)
+            MacroCues(kind: .play, size: size, showsChordCue: showsChordCue)
         } else if fLabel == "●" {
-            MacroCues(kind: .record, size: size)
+            MacroCues(kind: .record, size: size, showsChordCue: showsChordCue)
         } else if fLabel == "■" && gLabel.isEmpty {
             MacroSymbolView(symbol: .stop, mark: size * 0.663)
         } else {
@@ -1781,12 +1799,15 @@ private struct MacroCues: View {
     enum Kind { case play, record }
     var kind: Kind
     var size: CGFloat
+    var showsChordCue: Bool
 
     var body: some View {
         let mark = size * 0.663
         HStack(spacing: mark * 0.28) {
             MacroSymbolView(symbol: kind == .play ? .play : .record, mark: mark)
-            MacroSymbolView(symbol: kind == .play ? .iterate : .stop, mark: mark)
+            if showsChordCue {
+                MacroSymbolView(symbol: kind == .play ? .iterate : .stop, mark: mark)
+            }
         }
         .offset(y: -size * 0.08)
     }

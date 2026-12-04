@@ -64,27 +64,36 @@ private struct CalculatorMark: View {
                 CGRect(x: origin.x + x * unit, y: origin.y + y * unit, width: w * unit, height: h * unit)
             }
 
-            let casePath = Path(roundedRect: rect(4, 1.5, 24, 29), cornerRadius: 4 * unit)
-            let caseStyle: GraphicsContext.Shading = fullColor ? .color(Color(white: 0.76)) : .foreground
-            context.stroke(casePath, with: caseStyle, lineWidth: 1.6 * unit)
-            var display = context
-            display.opacity = fullColor ? 1 : 0.22
-            let displayRect = rect(7, 5, 18, 8)
-            let displayStyle: GraphicsContext.Shading = fullColor
-                ? .color(Color(red: 48 / 255, green: 16 / 255, blue: 19 / 255)) : .foreground
-            display.fill(Path(roundedRect: displayRect, cornerRadius: unit), with: displayStyle)
+            let casePath = Path(roundedRect: rect(2, 2, 28, 28), cornerRadius: 3.5 * unit)
+            let displayRect = rect(2, 2, 28, 8)
+            if fullColor {
+                var face = context
+                face.clip(to: casePath)
+                face.fill(casePath, with: .color(Color(red: 0.13, green: 0.15, blue: 0.12)))
+                face.fill(Path(displayRect), with: .color(Color(red: 0.19, green: 0.06, blue: 0.07)))
+            } else {
+                context.stroke(casePath, with: .foreground, lineWidth: 1.2 * unit)
+            }
 
             let readout = Text("RPN")
-                .font(.system(size: 6.5 * unit, weight: .bold))
+                .font(.system(size: 6.5 * unit, weight: .bold, design: .monospaced))
                 .foregroundColor(fullColor ? Color(red: 1, green: 82 / 255, blue: 72 / 255) : nil)
             context.draw(readout, at: CGPoint(x: displayRect.midX, y: displayRect.midY))
             for row in 0..<3 {
                 for column in 0..<3 {
-                    let key = rect(8 + CGFloat(column) * 6, 15 + CGFloat(row) * 4.6, 4, 2.8)
-                    let color: Color = column == 2 && row == 0 ? .orange
-                        : column == 2 && row == 1 ? .blue : Color(white: 0.86)
-                    let keyStyle: GraphicsContext.Shading = fullColor ? .color(color) : .foreground
-                    context.fill(Path(roundedRect: key, cornerRadius: 0.7 * unit), with: keyStyle)
+                    let x = 4 + CGFloat(column) * 8.3
+                    let y = 11 + CGFloat(row) * 6
+                    if fullColor {
+                        let accented = column == 2 && row < 2
+                        let color: Color = accented ? (row == 0 ? .orange : .blue) : Color(white: 0.23)
+                        let key = Path(roundedRect: rect(x, y, 7.4, 5.2), cornerRadius: unit)
+                        context.fill(key, with: .color(color))
+                        let dot = Path(roundedRect: rect(x + 2.55, y + 1.35, 2.3, 2.3), cornerRadius: 0.35 * unit)
+                        context.fill(dot, with: .color(Color(white: accented ? 0.12 : 0.94)))
+                    } else {
+                        let key = Path(roundedRect: rect(x + 1.1, y + 0.65, 5.2, 3.9), cornerRadius: unit)
+                        context.fill(key, with: .foreground)
+                    }
                 }
             }
         }

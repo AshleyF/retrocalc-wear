@@ -520,7 +520,6 @@ try {
   stackXOnTop = false;
 }
 
-const favicon = document.getElementById("favicon");
 const watch = document.getElementById("watch");
 const face = document.createElement("div");
 face.className = "face";
@@ -660,7 +659,7 @@ function addKey(page, spec) {
   button.style.setProperty("--left-column", column === 1 || column === 5 ? 6 - column : column);
   button.style.setProperty("--key-row", railIndex === undefined ? row
     : spec.role === "enter" ? `${railIndex + 1} / -1` : railIndex + 1);
-  button.setAttribute("aria-label", labelFor(spec));
+  button.setAttribute("aria-label", labelFor(spec, pageConfig(page.mode)));
   const inner = document.createElement("span");
   inner.className = "key-face";
   const current = keyAssignments[assignmentKey(page.mode, spec.code)] ?? defaultAssignments(page.mode, spec.code);
@@ -704,10 +703,11 @@ function addKey(page, spec) {
   }
   const legend = document.createElement("span");
   legend.className = "legend" + (spec.anchor ? " " + spec.anchor : "") + (spec.tight ? " tight" : "") + (spec.code === 17 ? " swap" : "");
+  const config = pageConfig(page.mode);
   if (spec.role === "f") {
-    legend.append(cuePair([playTriangle(), iterateMark()]));
+    legend.append(cuePair(config.F ? [playTriangle(), iterateMark()] : [playTriangle()]));
   } else if (spec.role === "g") {
-    legend.append(cuePair([recordDot(), stopSquare()]));
+    legend.append(cuePair(config.G ? [recordDot(), stopSquare()] : [recordDot()]));
   } else {
     if (spec.f) {
       const fLab = document.createElement("span");
@@ -852,10 +852,6 @@ function populateKeypadPage(page) {
       if (!config.G && !config.F) painted.f = "";
     }
     addKey(page, painted);
-    if (labels) {
-      const button = page.buttons[spec.code];
-      button.setAttribute("aria-label", `${spec.title}, G ${labels[0]}, F ${labels[1]}. Hold to edit conversion.`);
-    }
   }
 }
 
@@ -874,10 +870,16 @@ function updateAssignmentLegends() {
       if (!custom) {
         if (page.mode === "Conversions" && CONVERSIONS.some(([id]) => id === Number(code))) {
           const pair = { G: conversionCode(Number(code)), F: conversionCode(Number(code), true) };
+          const captions = [];
           for (const [slot, css] of [["G", ".f-lab"], ["F", ".g-lab"]]) {
+            if (!config[slot]) continue;
+            const caption = functionLegend(pair[slot], pair, {}, slot, pageUnits);
             const label = key.querySelector(css);
-            if (label) setKeyLegend(label, functionLegend(pair[slot], pair, {}, slot, pageUnits));
+            if (label) setKeyLegend(label, caption);
+            if (caption) captions.push(`${slot} ${caption}`);
           }
+          const title = key.querySelector(".title")?.textContent;
+          key.setAttribute("aria-label", `${[title, ...captions].join(", ")}. Hold to edit conversion.`);
         }
         const stock = defaultAssignments(page.mode, code);
         if (KEYPAD_DATA.angleConversions[stock.H]) {
@@ -892,11 +894,11 @@ function updateAssignmentLegends() {
       }
       const labels = key.querySelector(".legend");
       labels.replaceChildren();
-      const pairedTrig = [211, 212, 213].includes(custom.G) && custom.F === custom.G + 20;
+      const pairedTrig = config.G && config.F && [211, 212, 213].includes(custom.G) && custom.F === custom.G + 20;
       const pairedPercent = custom.Macro == null && custom.G === 67 && custom.F === 65 && config.G && config.F;
       labels.classList.toggle("tight", pairedTrig || pairedPercent);
       const holdShifts = ["G", "F"].filter(slot => config[slot] && assignedHold(Number(code), slot, custom) != null);
-      const sharedStorage = custom.G === 215 && custom.F === 235 &&
+      const sharedStorage = config.G && config.F && custom.G === 215 && custom.F === 235 &&
         assignedHold(Number(code), "G", custom) === NUMBERED_STORE_KEY &&
         assignedHold(Number(code), "F", custom) === NUMBERED_RECALL_KEY;
       const title = key.querySelector(".title");
@@ -1730,17 +1732,17 @@ function stopSquare() {
   return svg;
 }
 
-function labelFor(spec) {
-  if (spec.role === "h") return "H, advanced shift, G fixed decimals";
-  if (spec.code === 4) return "g, play, iterate";
-  if (spec.code === 9) return "f, record, stop";
+function labelFor(spec, config) {
+  if (spec.role === "h") return "H, advanced shift" + (config.F ? ", F fixed decimals" : "");
+  if (spec.code === 4) return "g, play" + (config.F ? ", iterate" : "");
+  if (spec.code === 9) return "f, record" + (config.G ? ", stop" : "");
   if (spec.code === 14) {
-    return "enter, hold for exponent entry, g clear x, f delete" + (isAdvanced() ? ", h clear stack" : "");
+    return ["enter", "hold for exponent entry", config.G && "g clear x", config.F && "f delete",
+      config.H && "h clear stack"].filter(Boolean).join(", ");
   }
-  if (spec.code === 15) return "plus, g store, f recall. Hold while shifted for numbered storage";
   const parts = [spec.title];
-  if (spec.f) parts.push("g " + spec.f);
-  if (spec.g) parts.push("f " + spec.g);
+  if (spec.f && (config.G || (config.F && defaultAssignments(config.mode, spec.code).Macro != null))) parts.push("g " + spec.f);
+  if (spec.g && config.F) parts.push("f " + spec.g);
   return parts.join(", ");
 }
 
@@ -2532,7 +2534,7 @@ function applyRollArrows() {
     const g = button.querySelector(".g-lab");
     if (f) f.textContent = legends.f;
     if (g) g.textContent = legends.g;
-    button.setAttribute("aria-label", labelFor(spec));
+    button.setAttribute("aria-label", labelFor(spec, pageConfig(page.mode)));
   }
 }
 
@@ -3784,8 +3786,6 @@ function render() {
     resumeCalculator.parentElement.hidden = selected === null;
   }
   if (resumeCompact) resumeCompact.hidden = selected === null;
-  const icon = "favicon" + (usesLed ? "-led" : "") + (leftHanded ? "-left" : "") + ".png";
-  if (favicon.getAttribute("href") !== icon) favicon.setAttribute("href", icon);
   if (calc.model.fullscreen) {
     hArmed = false;
     hWithG = false;
