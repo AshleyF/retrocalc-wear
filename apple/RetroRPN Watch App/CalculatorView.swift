@@ -6,6 +6,7 @@ import UIKit
 import WatchKit
 
 struct CalculatorView: View {
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
     // The LCD observes every value. The surrounding controls only observe
     // changes that affect the keypad or the expanded register view.
     @State private var calc = RPNCalculator()
@@ -32,6 +33,10 @@ struct CalculatorView: View {
         case financial = "TVM"
         case storage = "ST*"
     }
+    @State private var practiceCalculator = RPNCalculator()
+    @State private var practiceModel: RPNCalculator.Model?
+    private var readoutCalculator: RPNCalculator { practiceModel == nil ? calc : practiceCalculator }
+
     @State private var registerTab = RegisterTab.stack
     @State private var storageRow: Int?
     private struct AssignmentSlot: Identifiable {
@@ -131,6 +136,124 @@ struct CalculatorView: View {
     @Environment(\.displayScale) private var displayScale
     @Environment(\.scenePhase) private var scenePhase
 
+    @State private var syncPrograms = Array(repeating: [Int](), count: 26)
+    @State private var pendingSync: ConfigurationSync.Configuration = [:]
+
+    private struct SyncPage: Codable {
+        let mode: String
+        let G: Bool
+        let F: Bool
+        let H: Bool
+    }
+
+    private struct SyncLayout: Codable {
+        let pages: [SyncPage]
+        let assignments: [String: KeyAssignments]
+        let conversions: [Int: ConversionChoice]
+    }
+
+    private func hasConversion(_ assignments: KeyAssignments) -> Bool {
+        assignments.contains { $0.key != "Macro" && KeypadDefinitions.conversionReference($0.value) != nil }
+    }
+
+    private var configuration: ConfigurationSync.Configuration {
+        func json<T: Encodable>(_ value: T) -> String? {
+            (try? JSONEncoder().encode(value)).map { String(decoding: $0, as: UTF8.self) }
+        }
+        let choices = conversions.filter { code, choice in
+            guard choice.category == "Currency", !choice.manual, choice.swapped != true,
+                  let factory = ConversionEditor.defaultChoice(for: code) else { return true }
+            return choice.from?.short != factory.from?.short || choice.to?.short != factory.to?.short
+        }
+        let assignments = keyAssignments
+        let layout = SyncLayout(
+            pages: keypadPages.map { SyncPage(mode: $0.mode.rawValue, G: $0.hasG, F: $0.hasF, H: $0.hasH) },
+            assignments: assignments.filter { hasConversion($0.value) },
+            conversions: choices.mapValues { choice in
+                var choice = choice
+                if choice.category == "Currency" && !choice.manual { choice.rate = nil }
+                choice.date = nil
+                choice.fetched = nil
+                choice.lastUsed = nil
+                if choice.swapped == false { choice.swapped = nil }
+                return choice
+            }
+        )
+        var result = [
+            "layout": json(layout), "usesLed": json(usesLed), "contrast": json(contrast.rawValue),
+            "angleUnit": json(angleUnit.rawValue), "stackXOnTop": json(stackXOnTop),
+            "leftHanded": json(leftHanded), "shiftLabels": json(shiftLabels)
+        ].compactMapValues { $0 }
+        for (key, entry) in assignments where !hasConversion(entry) { result["key.\(key)"] = json(entry) }
+        for (index, program) in syncPrograms.enumerated() { result["macro.\(index)"] = json(program) }
+        return result
+    }
+
+    private func publishConfiguration() {
+        if restored && pendingSync.isEmpty { ConfigurationSync.shared.update(configuration) }
+    }
+
+    private func applyConfiguration(_ fields: ConfigurationSync.Configuration) {
+        if fields["stopwatchUnlocked"] == "true" { stopwatchUnlocked = true }
+        guard editingAssignment == nil, !calc.model.recMode, !calc.isExecutingProgram, !calc.hasHoldCheckpoint else {
+            pendingSync.merge(fields) { _, latest in latest }
+            return
+        }
+        func value<T: Decodable>(_ key: String, as type: T.Type) -> T? {
+            fields[key].flatMap { try? JSONDecoder().decode(type, from: Data($0.utf8)) }
+        }
+        var assignments = keyAssignments
+        var choices = conversions
+        let layout = value("layout", as: SyncLayout.self)
+        if let layout, !layout.pages.isEmpty {
+            let pages = layout.pages.map { KeypadPage(mode: KeypadMode(rawValue: $0.mode), hasG: $0.G, hasF: $0.F, hasH: $0.H) }
+            cancelCurrencyOperation()
+            for refresh in pendingCurrencyRefreshes.values { refresh.task.cancel() }
+            pendingCurrencyRefreshes.removeAll()
+            assignments = assignments.filter { key, entry in
+                !hasConversion(entry) && pages.contains { key.hasPrefix($0.mode.rawValue + ".") }
+            }
+            assignments.merge(layout.assignments) { _, incoming in incoming }
+            choices = layout.conversions
+            for (code, existing) in conversions where existing.category == "Currency" && !existing.manual {
+                guard var incoming = choices[code] ?? ConversionEditor.defaultChoice(for: code),
+                      incoming.category == "Currency", !incoming.manual,
+                      incoming.from?.short == existing.from?.short, incoming.to?.short == existing.to?.short else { continue }
+                incoming.rate = existing.rate
+                incoming.date = existing.date
+                incoming.fetched = existing.fetched
+                incoming.lastUsed = existing.lastUsed
+                choices[code] = incoming
+            }
+            updateKeypadPages(pages, select: pages.contains { $0.mode == keypadMode } ? keypadMode : pages[0].mode)
+        }
+        for field in fields.keys where field.hasPrefix("key.") {
+            let key = String(field.dropFirst(4))
+            if assignments[key].map(hasConversion) == true { continue }
+            if keypadPages.contains(where: { key.hasPrefix($0.mode.rawValue + ".") }) {
+                assignments[key] = value(field, as: KeyAssignments.self)
+            }
+        }
+        if layout != nil || fields.keys.contains(where: { $0.hasPrefix("key.") }) {
+            saveAssignments(assignments, conversions: choices)
+        }
+        if let value = value("usesLed", as: Bool.self) { usesLed = value }
+        if let value = value("leftHanded", as: Bool.self) { leftHanded = value }
+        if let value = value("shiftLabels", as: Bool.self) { shiftLabels = value }
+        if let value = value("stackXOnTop", as: Bool.self) { stackXOnTop = value; StackOrder.xOnTop = value }
+        if let value = value("contrast", as: String.self) { savedContrast = value }
+        if let value = value("angleUnit", as: String.self) { savedAngleUnit = value }
+        var programs = syncPrograms
+        for index in programs.indices {
+            if let program = value("macro.\(index)", as: [Int].self) { programs[index] = program }
+        }
+        if programs != syncPrograms {
+            syncPrograms = programs
+            calc.applySyncedPrograms(programs)
+            CalculatorStore.save(calc.model)
+        }
+    }
+
     var body: some View {
         let _ = bindFaceActions()
         GeometryReader { geo in
@@ -147,10 +270,19 @@ struct CalculatorView: View {
                                     flashedCode: flashedCode,
                                     xOnTop: stackXOnTop,
                                     leftHanded: leftHanded,
-                                    mode: $keypadMode, pages: keypadPages,
+                                    mode: Binding(get: { keypadMode }, set: { page in
+                                        if page != keypadMode { ConfigurationSync.shared.noteLocalCalculationChange() }
+                                        keypadMode = page
+                                    }), pages: keypadPages,
                                     usesLed: usesLed,
-                                    hArmed: $hArmed,
-                                    hWithG: $hWithG,
+                                    hArmed: Binding(get: { hArmed }, set: { armed in
+                                        if armed != hArmed { ConfigurationSync.shared.noteLocalCalculationChange() }
+                                        hArmed = armed
+                                    }),
+                                    hWithG: Binding(get: { hWithG }, set: { withG in
+                                        if withG != hWithG { ConfigurationSync.shared.noteLocalCalculationChange() }
+                                        hWithG = withG
+                                    }),
                                     fShift: screen.fMode,
                                     gShift: screen.gMode,
                                     shiftLabels: shiftLabels,
@@ -164,8 +296,11 @@ struct CalculatorView: View {
                                     conversions: conversions,
                                     assignments: keyAssignments,
                                     displayContrast: contrast,
+                                    readLiveModel: { faceActions.liveModel() },
                                     onEditAssignment: { faceActions.editAssignment($0, $1) },
                                     onApplyConversion: { faceActions.applyConversion($0, $1) },
+                                    onLiveConversion: { faceActions.liveConversion($0, $1) },
+                                    onLiveKey: { faceActions.liveKey($0) },
                                     onEnterDown: { faceActions.enterDown() },
                                     onBeginHoldPreview: { faceActions.beginHold() },
                                     onFinishHoldPreview: { faceActions.finishHold($0) }
@@ -230,24 +365,28 @@ struct CalculatorView: View {
                 .accessibilityElement(children: .combine)
             }
         }
+        .onChange(of: [assignmentData, conversionData, keypadPagesData]) { _, _ in publishConfiguration() }
+        .onChange(of: [usesLed, leftHanded, shiftLabels, stackXOnTop]) { _, _ in publishConfiguration() }
+        .onChange(of: [savedAngleUnit, savedContrast]) { _, _ in publishConfiguration() }
+        .onChange(of: syncPrograms) { _, _ in publishConfiguration() }
         .onChange(of: keypadMode) { _, mode in
             cancelCurrencyOperation()
             if let page = keypadPages.first(where: { $0.mode == mode }),
                (!page.hasG && calc.model.fMode) || (!page.hasF && calc.model.gMode) {
                 calc.resetKeypadShifts()
             }
+            publishLiveCalculator(calc.model)
         }
+        .onChange(of: [hArmed, hWithG]) { _, _ in publishLiveCalculator(calc.model) }
         .background { KeyFeedbackView(feedback: keyFeedback) }
         .onReceive(calc.$model) { model in
+            publishLiveCalculator(model)
             let next = CalculatorScreenState(model)
             if screen != next { screen = next }
             guard fullscreenEdge.shown != model.fullscreen else { return }
             fullscreenEdge.shown = model.fullscreen
             let isFull = model.fullscreen
             CalculatorStore.saveStackVisibility(isFull)
-            cancelCurrencyOperation()
-            if hArmed { hArmed = false }
-            if hWithG { hWithG = false }
             if !isFull {
                 if showsPortrait { showsPortrait = false }
                 if showsOutpost { showsOutpost = false }
@@ -308,24 +447,37 @@ struct CalculatorView: View {
             crownFocused = !isEditing
         }
         .onChange(of: registerTab) { _, tab in
+            publishLiveCalculator(calc.model)
             if tab != .storage { storageRow = nil }
             crownFocused = editingAssignment == nil
         }
+        .onChange(of: isLuminanceReduced) { _, reduced in
+            if reduced { saveBeforeSleep() }
+            else { ConfigurationSync.shared.beginWakeSync() }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
+                if !isLuminanceReduced { ConfigurationSync.shared.beginWakeSync() }
+                ConfigurationSync.shared.drainLiveKeys()
                 if editingAssignment == nil { crownFocused = true }
                 audience.start()
                 refreshRecentlyUsedCurrencies()
             } else {
-                audience.stop()
-                if phase == .background { CalculatorStore.flush() }
+                if phase == .background { audience.stop() }
+                saveBeforeSleep()
             }
         }
         .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in
             if scenePhase == .active { refreshRecentlyUsedCurrencies() }
         }
         .onReceive(Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()) { _ in
+            ConfigurationSync.shared.drainLiveKeys()
             guard editingAssignment == nil else { return }
+            if !pendingSync.isEmpty && !calc.model.recMode && !calc.isExecutingProgram && !calc.hasHoldCheckpoint {
+                let fields = pendingSync
+                pendingSync.removeAll()
+                applyConfiguration(fields)
+            }
             if registerTab != .storage { WatchInput.releaseDelays() }
             if !crownFocused { crownFocused = true }
         }
@@ -345,7 +497,63 @@ struct CalculatorView: View {
             }
             if let saved = CalculatorStore.load() {
                 calc.restore(saved)
+                syncPrograms = saved.programs
             }
+            ConfigurationSync.shared.apply = { applyConfiguration($0) }
+            ConfigurationSync.shared.shareStopwatchUnlock(false)
+            ConfigurationSync.shared.applyCalculationCopy = { applyCalculationCopy($0, expected: $1) }
+            ConfigurationSync.shared.applyLivePractice = { snapshot in
+                guard let snapshot else {
+                    if practiceModel != nil {
+                        practiceModel = nil
+                        publishLiveCalculator(calc.model)
+                    }
+                    return
+                }
+                let decoder = JSONDecoder()
+                decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+                    positiveInfinity: "+Infinity", negativeInfinity: "-Infinity", nan: "NaN"
+                )
+                guard let model = try? decoder.decode(RPNCalculator.Model.self, from: Data(snapshot.utf8)) else { return }
+                practiceCalculator.restore(model)
+                practiceModel = model
+                publishLiveCalculator(calc.model)
+            }
+            ConfigurationSync.shared.acceptsLiveKeys = {
+                editingAssignment == nil && !showsSettings &&
+                    !showsPortrait && !showsOutpost && !stopwatchRunning &&
+                    !calc.hasHoldCheckpoint
+            }
+            ConfigurationSync.shared.applyLiveClear = {
+                hArmed = false
+                hWithG = false
+                pressKey(RPNCalculator.advancedFunctionKeys.lowerBound + 22, preservingStackView: true)
+            }
+            ConfigurationSync.shared.applyLiveStopwatch = { seconds in
+                practiceModel = nil
+                clearStopwatchResult()
+                calc.pushStopwatchResult(seconds)
+                commit()
+            }
+            ConfigurationSync.shared.applyLiveHistory = {
+                practiceModel = nil
+                applyCrown(steps: $0)
+            }
+            ConfigurationSync.shared.liveMirrorChanged = { enabled in
+                if enabled { publishLiveCalculator(calc.model) }
+            }
+            ConfigurationSync.shared.applySequencedKeypad = { rawMode, previousMode in
+                practiceModel = nil
+                guard keypadMode.rawValue == previousMode,
+                      let page = keypadPages.first(where: { $0.mode.rawValue == rawMode }) else { return }
+                hArmed = false
+                hWithG = false
+                keypadMode = page.mode
+                if (!page.hasG && calc.model.fMode) || (!page.hasF && calc.model.gMode) {
+                    calc.resetKeypadShifts()
+                }
+            }
+            ConfigurationSync.shared.update(configuration)
             if scenePhase == .active { refreshRecentlyUsedCurrencies() }
             audience.start()
             if let shot = ProcessInfo.processInfo.environment["RETRORPN_SHOT"] {
@@ -405,7 +613,7 @@ struct CalculatorView: View {
     @ViewBuilder
     private func stackButton(_ layout: FaceLayout) -> some View {
         let display = Color.clear.overlay(alignment: .top) {
-            LCDView(calc: calc, showsStack: false, usesLed: usesLed, contrast: contrast,
+            LCDView(calc: readoutCalculator, showsStack: false, usesLed: usesLed, contrast: contrast,
                     showsH: keypadPages.first { $0.mode == keypadMode }?.hasH == true, hArmed: hArmed, hWithG: hWithG,
                     censorsAudience: audience.shows, stopwatchClock: stopwatchUnlocked ? stopwatchClock : nil)
                 .frame(width: layout.keypadSize.width, height: layout.displayHeight)
@@ -451,11 +659,13 @@ struct CalculatorView: View {
         cancelCurrencyOperation()
         stopwatchClock.start(at: release)
         stopwatchRunning = true
+        publishLiveCalculator(calc.model)
     }
 
     private func stopStopwatch(at touchTime: TimeInterval) {
         guard let elapsed = stopwatchClock.stop(at: touchTime) else { return }
         stopwatchRunning = false
+        ConfigurationSync.shared.noteLocalCalculationChange()
         calc.pushStopwatchResult(elapsed)
         commit()
     }
@@ -472,7 +682,10 @@ struct CalculatorView: View {
                     ZStack {
                         if outpostPrepared || showsOutpost {
                             OutpostGameView(usesLed: usesLed, isActive: showsOutpost, hasDiscoveredPrize: stopwatchUnlocked,
-                                            onFindPrize: { stopwatchUnlocked = true }, onExit: collapseAll)
+                                            onFindPrize: {
+                                                stopwatchUnlocked = true
+                                                ConfigurationSync.shared.shareStopwatchUnlock(true)
+                                            }, onExit: collapseAll)
                                 .allowsHitTesting(showsOutpost)
                                 .accessibilityHidden(!showsOutpost)
                         }
@@ -573,21 +786,22 @@ struct CalculatorView: View {
     private var registerDisplay: some View {
         let stats = ["n", "Σx", "Σx²", "Σy", "Σy²", "Σxy"]
         let tvm = ["N", "i%", "PV", "PMT", "FV"]
+        let model = practiceModel ?? calc.model
         let registers: [(label: String, value: Double)]? = switch registerTab {
         case .stack:
             nil
         case .statistics:
-            Array(zip(stats, calc.model.statistics.registers))
+            Array(zip(stats, model.statistics.registers))
         case .financial:
-            Array(zip(tvm, calc.model.tvmRegisters))
+            Array(zip(tvm, model.tvmRegisters))
         case .storage:
-            calc.model.numberedRegisters.enumerated().map { (String($0.offset), $0.element) }
+            model.numberedRegisters.enumerated().map { (String($0.offset), $0.element) }
         }
         // The five rows stay mounted. Opening the stack only changes opacity, so
         // the rows are not built or laid out on the tap. The revision leaves the
         // fullscreen flag out; the digits themselves follow the calculator.
         let display = KeptStack(revision: stackFaceRevision) {
-            LCDView(calc: calc, showsStack: true, registers: registers,
+            LCDView(calc: readoutCalculator, showsStack: true, registers: registers,
                     storagePosition: registerTab == .storage ? $storageRow : nil,
                     onStorageTap: registerTab == .storage ? { faceActions.collapse() } : nil,
                     usesLed: usesLed, contrast: contrast, showsH: keypadPages.first { $0.mode == keypadMode }?.hasH == true, showsCredit: false,
@@ -710,7 +924,10 @@ struct CalculatorView: View {
             editingAssignment = AssignmentSlot(page: page, code: code)
         }
         faceActions.applyConversion = { applyConversion($0, reverse: $1) }
+        faceActions.liveConversion = { applyConversion($0, reverse: $1, preservingStackView: true) }
+        faceActions.liveKey = { pressKey($0, preservingStackView: true) }
         faceActions.enterDown = { keyFeedback.press() }
+        faceActions.liveModel = { calc.model }
         faceActions.beginHold = {
             cancelCurrencyOperation()
             calc.beginHoldCheckpoint()
@@ -748,6 +965,8 @@ struct CalculatorView: View {
         var assignments: [String: KeyAssignments]
         var contrast: DisplayContrast
         var stopwatchUnlocked: Bool
+        var showsPractice: Bool
+        var censorsAudience: Bool
     }
 
     private func keypadRevision(layout: FaceLayout, screenSize: CGSize) -> KeypadRevision {
@@ -759,23 +978,25 @@ struct CalculatorView: View {
             selectingTVMRegister: screen.selectingTVMRegister, recording: screen.recMode,
             screenSize: screenSize, keypadWidth: layout.keypadSize.width, displayHeight: layout.displayHeight,
             keypadHeight: layout.keypadSize.height, gap: layout.gap, conversions: conversions,
-            assignments: keyAssignments, contrast: contrast, stopwatchUnlocked: stopwatchUnlocked
+            assignments: keyAssignments, contrast: contrast, stopwatchUnlocked: stopwatchUnlocked,
+            showsPractice: practiceModel != nil, censorsAudience: audience.shows
         )
     }
 
     /// Everything that changes the expanded rows except the stack digits, which
     /// follow the calculator on their own. Fullscreen is not part of it.
     private var stackFaceRevision: String {
+        let model = practiceModel ?? calc.model
         let extra: String
         switch registerTab {
         case .stack:
             extra = ""
         case .statistics:
-            extra = calc.model.statistics.registers.map(\.description).joined(separator: ",")
+            extra = model.statistics.registers.map(\.description).joined(separator: ",")
         case .financial:
-            extra = calc.model.tvmRegisters.map(\.description).joined(separator: ",")
+            extra = model.tvmRegisters.map(\.description).joined(separator: ",")
         case .storage:
-            extra = calc.model.numberedRegisters.map(\.description).joined(separator: ",")
+            extra = model.numberedRegisters.map(\.description).joined(separator: ",")
         }
         let hasH = keypadPages.first { $0.mode == keypadMode }?.hasH == true
         return [
@@ -785,7 +1006,7 @@ struct CalculatorView: View {
             showsSettings ? "settings" : "", showsPortrait ? "portrait" : "",
             showsOutpost ? "outpost" : "", outpostPrepared ? "ready" : "",
             angleUnit.rawValue, leftHanded ? "left" : "right", shiftLabels ? "shift" : "",
-            extra,
+            practiceModel == nil ? "" : "practice", extra,
         ].joined(separator: "|")
     }
 
@@ -943,9 +1164,10 @@ struct CalculatorView: View {
         return task
     }
 
-    private func applyConversion(_ code: Int, reverse: Bool) -> Bool {
+    private func applyConversion(_ code: Int, reverse: Bool, preservingStackView: Bool = false) -> Bool {
+        practiceModel = nil
         cancelCurrencyOperation()
-        guard !calc.model.fullscreen,
+        guard preservingStackView || !calc.model.fullscreen,
               var choice = conversions[code] ?? ConversionEditor.defaultChoice(for: code) else { return false }
         if choice.category == "Currency" && !choice.manual {
             choice.lastUsed = Date()
@@ -960,7 +1182,7 @@ struct CalculatorView: View {
                     fetchingCurrency = false
                     if let updated {
                         currencyStatus = nil
-                        runConversion(updated, reverse: reverse)
+                        runConversion(updated, reverse: reverse, preservingStackView: preservingStackView)
                     } else {
                         currencyStatus = "Rate unavailable"
                     }
@@ -968,22 +1190,35 @@ struct CalculatorView: View {
                 return true
             }
         }
-        runConversion(choice, reverse: reverse)
+        runConversion(choice, reverse: reverse, preservingStackView: preservingStackView)
         return true
     }
 
-    private func runConversion(_ choice: ConversionChoice, reverse: Bool) {
+    private func runConversion(_ choice: ConversionChoice, reverse: Bool, preservingStackView: Bool) {
         guard let recipe = choice.recipe(reverse: reverse) else { return }
         keyFeedback.press()
-        calc.pressConversion(recipe)
+        if !preservingStackView { ConfigurationSync.shared.noteLocalCalculationChange() }
+        calc.pressConversion(recipe, preservingStackView: preservingStackView)
         commit()
     }
 
-    private func pressKey(_ code: Int) {
+    private func pressKey(_ code: Int, preservingStackView: Bool = false) {
+        practiceModel = nil
+        if !preservingStackView {
+            ConfigurationSync.shared.noteLocalCalculationChange()
+        }
         clearStopwatchResult()
         cancelCurrencyOperation()
         audience.noteUse()
-        calc.press(row: code / 5, column: code % 5)
+        let draws = ConfigurationSync.shared.liveRandomDraws
+        ConfigurationSync.shared.liveRandomDraws = []
+        if draws.isEmpty {
+            calc.press(row: code / 5, column: code % 5, preservingStackView: preservingStackView)
+        } else {
+            calc.supplyRandom(draws) {
+                calc.press(row: code / 5, column: code % 5, preservingStackView: preservingStackView)
+            }
+        }
         if code != 14 && code != RPNCalculator.exponentKey { keyFeedback.press() }
         commit()
     }
@@ -1006,7 +1241,12 @@ struct CalculatorView: View {
             }
         }
         if let replayed { pulse(replayed) }
-        if changed { commit() }
+        if changed {
+            practiceModel = nil
+            ConfigurationSync.shared.noteLocalCalculationChange()
+            publishLiveCalculator(calc.model)
+            commit()
+        }
     }
 
     /// Undo and redo have no finger on the key. Hold the same pressed look long
@@ -1024,9 +1264,111 @@ struct CalculatorView: View {
         }
     }
 
+    private struct LiveCalculatorFrame: Codable {
+        let model: RPNCalculator.Model
+        let keypad: String
+        let hArmed: Bool
+        let hWithG: Bool
+        let undo: RPNCalculator.Model?
+        let redo: RPNCalculator.Model?
+        var watchRevision: Int? = nil
+        var rejectedInput: Int? = nil
+        var watchReadout: String? = nil
+        var watchPresentation: String? = nil
+        var wakeSyncToken: String? = nil
+    }
+
+    private func applyCalculationCopy(_ snapshot: String, expected: String) -> Bool {
+        guard !calc.isExecutingProgram, !calc.hasHoldCheckpoint else { return false }
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(
+            positiveInfinity: "+Infinity", negativeInfinity: "-Infinity", nan: "NaN"
+        )
+        guard let proposed = try? decoder.decode(LiveCalculatorFrame.self, from: Data(snapshot.utf8)),
+              let baseline = try? decoder.decode(LiveCalculatorFrame.self, from: Data(expected.utf8)),
+              baseline.keypad == keypadMode.rawValue, baseline.hArmed == hArmed, baseline.hWithG == hWithG,
+              CalculationCopyRule.accepts(expectedRevision: baseline.watchRevision,
+                                           currentRevision: ConfigurationSync.shared.localCalculationRevision),
+              keypadPages.contains(where: { $0.mode.rawValue == proposed.keypad }) else { return false }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        encoder.nonConformingFloatEncodingStrategy = .convertToString(
+            positiveInfinity: "+Infinity", negativeInfinity: "-Infinity", nan: "NaN"
+        )
+        var current = calc.model
+        var compared = baseline.model
+        current.programs = []
+        compared.programs = []
+        current.fullscreen = false
+        compared.fullscreen = false
+        guard let currentData = try? encoder.encode(current),
+              currentData == (try? encoder.encode(compared)) else { return false }
+        practiceModel = nil
+        calc.applySyncedCalculation(proposed.model)
+        keypadMode = KeypadMode(rawValue: proposed.keypad)
+        hArmed = proposed.hArmed
+        hWithG = proposed.hWithG
+        commit()
+        return true
+    }
+
+    private func publishLiveCalculator(_ model: RPNCalculator.Model) {
+        guard restored else { return }
+        let undo = calc.undoPreview
+        let redo = calc.redoPreview
+        let keypad = keypadMode.rawValue
+        let armed = hArmed
+        let withG = hWithG
+        let revision = ConfigurationSync.shared.localCalculationRevision
+        let rejected = ConfigurationSync.shared.rejectedLiveInput
+        let wakeToken = ConfigurationSync.shared.wakeSyncToken
+        let presentation: String?
+        if showsSettings || showsPortrait || showsOutpost || (model.fullscreen && registerTab != .stack) {
+            presentation = "view"
+        } else if !model.fullscreen && (stopwatchClock.ready || stopwatchClock.running ||
+                                      stopwatchClock.elapsed(now: StopwatchClock.now) != nil) {
+            presentation = "stopwatch"
+        } else if practiceModel != nil {
+            presentation = "practice"
+        } else {
+            presentation = nil
+        }
+        let displayModel = practiceModel ?? model
+        ConfigurationSync.shared.sendLiveCalculator {
+            let readout = calc.readout(for: 0, model: displayModel).debugText
+            func compact(_ model: RPNCalculator.Model) -> RPNCalculator.Model {
+                var state = model
+                state.fullscreen = false
+                // Finished programs already travel through configuration sync.
+                guard state.programs.indices.contains(state.progNum) else { return state }
+                let activeProgram = Array(state.programs[state.progNum].suffix(3_000))
+                state.programs = Array(repeating: [], count: state.programs.count)
+                state.programs[state.progNum] = activeProgram
+                return state
+            }
+            let encoder = JSONEncoder()
+            encoder.nonConformingFloatEncodingStrategy = .convertToString(
+                positiveInfinity: "+Infinity", negativeInfinity: "-Infinity", nan: "NaN"
+            )
+            let frame = LiveCalculatorFrame(model: compact(model), keypad: keypad,
+                                            hArmed: armed, hWithG: withG,
+                                            undo: undo.map(compact), redo: redo.map(compact),
+                                            watchRevision: revision, rejectedInput: rejected,
+                                            watchReadout: readout, watchPresentation: presentation,
+                                            wakeSyncToken: wakeToken)
+            return (try? encoder.encode(frame)).map { String(decoding: $0, as: UTF8.self) }
+        }
+    }
+
+    private func saveBeforeSleep() {
+        commit()
+        CalculatorStore.flush()
+    }
+
     private func commit() {
         guard !calc.hasHoldCheckpoint else { return }
         CalculatorStore.save(calc.model)
+        if !calc.model.recMode && syncPrograms != calc.model.programs { syncPrograms = calc.model.programs }
     }
 }
 
@@ -1337,12 +1679,14 @@ private final class WristAudience: ObservableObject {
     var shows: Bool { presenting }
     private let motion = CMMotionManager()
     private var detector = WristAudienceDetector()
+    private var upsideDown = false
 
     func start() {
         guard motion.isDeviceMotionAvailable, !motion.isDeviceMotionActive else { return }
         motion.deviceMotionUpdateInterval = 0.05
         motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
             guard let self, let data, self.motion.isDeviceMotionActive else { return }
+            self.upsideDown = data.gravity.y > (self.upsideDown ? 0.55 : 0.75)
             self.detector.observe(self.orientation(data), faceDown: data.gravity.z > 0.85, at: data.timestamp)
             self.publishPose()
         }
@@ -1351,6 +1695,7 @@ private final class WristAudience: ObservableObject {
     func stop() {
         motion.stopDeviceMotionUpdates()
         detector = WristAudienceDetector()
+        upsideDown = false
         publishPose()
     }
 
@@ -1366,13 +1711,15 @@ private final class WristAudience: ObservableObject {
     }
 
     private func publishPose() {
-        if presenting != detector.presenting { presenting = detector.presenting }
+        let shows = detector.presenting || upsideDown
+        if presenting != shows { presenting = shows }
     }
 }
 
 /// Buttons inside the kept stack call through here, so the rows can stay mounted
 /// while the actions still see the latest view state.
 private final class FaceActions {
+    var liveModel: () -> RPNCalculator.Model = { .init() }
     var collapse: () -> Void = {}
     var collapseStack: () -> Void = {}
     var flip: () -> Void = {}
@@ -1381,6 +1728,8 @@ private final class FaceActions {
     var pressKey: (Int) -> Void = { _ in }
     var editAssignment: (KeypadMode, Int) -> Void = { _, _ in }
     var applyConversion: (Int, Bool) -> Bool = { _, _ in false }
+    var liveConversion: (Int, Bool) -> Bool = { _, _ in false }
+    var liveKey: (Int) -> Void = { _ in }
     var enterDown: () -> Void = {}
     var beginHold: () -> Void = {}
     var finishHold: (Bool) -> Void = { _ in }

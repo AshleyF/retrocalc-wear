@@ -11,7 +11,7 @@ enum DisplayContrast: String, CaseIterable {
     var inactiveOpacity: Double {
         switch self {
         case .low: 1
-        case .medium: 0.75
+        case .medium: 0.60
         case .high: 0
         }
     }

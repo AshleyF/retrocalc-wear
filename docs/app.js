@@ -1,4 +1,4 @@
-const { RPNCalculator, KEY_LABELS, EXPONENT_KEY, ANGLE_UNITS, ADVANCED_FUNCTION_BASE, DISPLAY_CELL_COUNT, CUSTOM_CONVERSION_BASE, displayValue } = window.RetroRPN;
+const { RPNCalculator, KEY_LABELS, EXPONENT_KEY, ANGLE_UNITS, ADVANCED_FUNCTION_BASE, DISPLAY_CELL_COUNT, CUSTOM_CONVERSION_BASE } = window.RetroRPN;
 
 const KEYS = [
   { code: 0, title: "÷", f: "a", g: "", role: "normal" },
@@ -428,8 +428,76 @@ const GRID = {
   15: [1, 4], 16: [2, 4], 17: [3, 4], 18: [4, 4],
 };
 
+const configurationBridge = window.webkit?.messageHandlers?.retrorpnConfiguration;
+let lastSyncedConfiguration = "";
+let configurationScheduled = false;
+let incomingConfiguration = {};
+
+let liveMirrorEnabled = false;
+let liveMirrorFrame = null;
+let mirrorDisplayExpanded = false;
+const offlineBaselineKey = "retrorpn.offlineCalculation";
+let offlineBaseline = null;
+if (configurationBridge) {
+  try {
+    const saved = localStorage.getItem(offlineBaselineKey);
+    offlineBaseline = migrateOfflineBaseline(saved);
+    if (offlineBaseline !== saved) saveOfflineBaseline(offlineBaseline);
+  } catch {}
+}
+let offlineWatchFrame = null;
+let calculationConflict = false;
+let pendingCalculationCopy = null;
+const isUsingLiveCalculator = () => liveMirrorEnabled && !offlineBaseline;
+const displayExpanded = () => isUsingLiveCalculator() ? mirrorDisplayExpanded : calc.model.fullscreen;
+let pendingMirrorFrame = null;
+let mirrorRender = 0;
+let mirrorInputSequence = 0;
+let mirrorPredictionReady = false;
+let pendingMirrorInputs = [];
+let lastLiveFrameAt = 0;
+let lastLiveProbeAt = 0;
+let liveStatusSent = "";
+let liveSyncDetail = "";
+
+function publishLiveSyncStatus(status) {
+  if (status !== "different") liveSyncDetail = "";
+  const sent = status + "\n" + liveSyncDetail;
+  if (!configurationBridge || liveStatusSent === sent) return;
+  liveStatusSent = status + "\n" + liveSyncDetail;
+  configurationBridge.postMessage({
+    _calculationSyncStatus: status,
+    _calculationSyncDetail: liveSyncDetail
+  });
+}
+
+if (configurationBridge) {
+  setInterval(() => {
+    if (!liveMirrorEnabled || document.hidden) return;
+    const now = Date.now();
+    const waitingSince = pendingMirrorInputs[0]?.sentAt;
+    const stalled = waitingSince ? now - waitingSince >= 2500 : now - lastLiveFrameAt >= 6500;
+    if (stalled && !calculationConflict) publishLiveSyncStatus("stalled");
+    if (now - lastLiveProbeAt >= 4000 || stalled && now - lastLiveProbeAt >= 1500) {
+      lastLiveProbeAt = now;
+      configurationBridge.postMessage({ _refreshLiveCalculation: "true" });
+      if (!calculationConflict && !offlineBaseline && pendingMirrorInputs.length) transmitMirrorInputs();
+    }
+  }, 750);
+}
+const mirrorShift = { armed: false, withG: false };
+let keypadBeforeMirror = null;
+let resumingLiveCalculator = false;
+const mirrorCalculator = new RPNCalculator();
+mirrorCalculator.onUpdate = () => {
+  if (liveMirrorFrame && !replayingMirrorInputs) paintLiveCalculation();
+};
+let replayingMirrorInputs = false;
+const visibleCalculator = () => isUsingLiveCalculator() && liveMirrorFrame ? mirrorCalculator : calc;
 const calc = new RPNCalculator();
 const CALCULATOR_STATE_KEY = "retrorpn.state";
+let restoredSyncState = null;
+let liveCheckpointTimer = null;
 try {
   const snapshot = JSON.parse(localStorage.getItem(CALCULATOR_STATE_KEY), (_, value) => {
     return ["Infinity", "-Infinity", "NaN"].includes(value?.nonFinite) ? Number(value.nonFinite) : value;
@@ -438,16 +506,35 @@ try {
       [4, 26].includes(snapshot.programs?.length) && snapshot.programs.every(Array.isArray) &&
       [snapshot.x, snapshot.y, snapshot.z, snapshot.t, snapshot.stored].every(
         value => typeof value === "number")) {
-    calc.restore(snapshot);
+    const { syncCheckpoint, ...model } = snapshot;
+    calc.restore(model);
+    if (configurationBridge && syncCheckpoint) {
+      restoredSyncState = syncCheckpoint;
+      offlineBaseline = migrateOfflineBaseline(syncCheckpoint.baseline);
+    }
   }
 } catch (error) { /* Start fresh if storage is unavailable or invalid. */ }
 let personalSnapshot = calc.model;
 
 function saveCalculatorState() {
+  clearTimeout(liveCheckpointTimer);
+  liveCheckpointTimer = null;
   try {
-    localStorage.setItem(CALCULATOR_STATE_KEY, JSON.stringify(personalSnapshot, (_, value) =>
+    const usingMirror = liveMirrorEnabled && liveMirrorFrame && !offlineBaseline;
+    const model = usingMirror ? { ...mirrorCalculator.model, fullscreen: mirrorDisplayExpanded } : personalSnapshot;
+    const syncCheckpoint = configurationBridge ? {
+      baseline: usingMirror ? calculationSignature(liveMirrorFrame) : offlineBaseline,
+      keypad: keypadMode,
+      hArmed: usingMirror ? mirrorShift.armed : hArmed,
+      hWithG: usingMirror ? mirrorShift.withG : hWithG
+    } : undefined;
+    localStorage.setItem(CALCULATOR_STATE_KEY, JSON.stringify({ ...model, syncCheckpoint }, (_, value) =>
       typeof value === "number" && !Number.isFinite(value) ? { nonFinite: String(value) } : value));
   } catch (error) { /* The calculator still works without storage. */ }
+}
+
+function scheduleLiveCheckpoint() {
+  if (liveCheckpointTimer === null) liveCheckpointTimer = setTimeout(saveCalculatorState, 120);
 }
 
 window.addEventListener("pagehide", saveCalculatorState);
@@ -463,6 +550,11 @@ let flashTimer = 0;
 const stopwatchStorage = "retrorpn.stopwatchUnlocked";
 let stopwatchUnlocked = false;
 try { stopwatchUnlocked = localStorage.getItem(stopwatchStorage) === "1"; } catch {}
+function unlockStopwatch() {
+  stopwatchUnlocked = true;
+  try { localStorage.setItem(stopwatchStorage, "1"); } catch {}
+}
+
 let stopwatchStarted = null;
 let stopwatchElapsed = null;
 let stopwatchFrame = 0;
@@ -471,6 +563,10 @@ let showsPortrait = false;
 let showsOutpost = false;
 let showsSettings = false;
 let showingSomeone = false;
+window.setRetroRPNAudience = function (showing) {
+  showingSomeone = showing;
+  censorAudience();
+};
 let expandedPane = "main";
 let leftHanded = false;
 let shiftLabels = false;
@@ -487,7 +583,7 @@ try {
     pageConfigs = pages;
     KEYPAD_MODES.splice(0, KEYPAD_MODES.length, ...pages.map(page => page.mode));
   }
-  const saved = localStorage.getItem(keypadModeStorage);
+  const saved = restoredSyncState?.keypad ?? localStorage.getItem(keypadModeStorage);
   keypadMode = KEYPAD_MODES.includes(saved) ? saved : KEYPAD_MODES.includes("Classic") ? "Classic" : KEYPAD_MODES[0];
 } catch {}
 const pageConfig = mode => pageConfigs.find(page => page.mode === mode) ?? defaultPage(mode);
@@ -499,8 +595,8 @@ const compactRail = mode => shiftCount(mode) >= 3;
 const isAdvanced = () => hasH(keypadMode);
 const pageTitle = mode => mode.startsWith("custom-") ? "Custom" : mode;
 const shiftForKey = code => ({4: "G", 9: "F", [H_KEY]: "H"})[code];
-let hArmed = false;
-let hWithG = false;
+let hArmed = restoredSyncState?.hArmed === true;
+let hWithG = restoredSyncState?.hWithG === true;
 let usesLed = true;
 const CONTRAST_LEVELS = ["Low", "Medium", "High"];
 let displayContrast = "Medium";
@@ -788,6 +884,7 @@ let configuredConversions = {};
 try { configuredConversions = JSON.parse(localStorage.getItem("retrorpn.conversionKeys")) || {}; } catch {}
 
 function saveConversions() {
+  scheduleCompanionConfiguration();
   try { localStorage.setItem(conversionStorage, JSON.stringify(configuredConversions)); } catch {}
 }
 
@@ -817,6 +914,7 @@ function updateConversionLegend(code) {
 }
 
 function saveKeyAssignments(pending = {}) {
+  scheduleCompanionConfiguration();
   Object.assign(configuredConversions, pending);
   const used = new Set(Object.values(keyAssignments).flatMap(assignments =>
     Object.entries(assignments).filter(([slot]) => slot !== "Macro").map(([, code]) => conversionReference(code)?.key)));
@@ -1357,6 +1455,7 @@ function updateWrapCopies() {
 }
 
 function installKeypadPages(mode) {
+  scheduleCompanionConfiguration();
   finishKeypadWrap();
   try { localStorage.setItem(pageStorage, JSON.stringify(pageConfigs)); } catch {}
   KEYPAD_MODES.splice(0, KEYPAD_MODES.length, ...pageConfigs.map(page => page.mode));
@@ -1421,16 +1520,20 @@ for (const type of ["transitionend", "transitioncancel"]) {
 }
 updateWrapCopies();
 
-function selectKeypadPage(mode, wrap = null, save = selected === null) {
+function selectKeypadPage(mode, wrap = null, save = selected === null && !liveMirrorEnabled, mirror = false) {
   finishKeypadWrap();
   wrapTarget = wrap;
   if (keypadMode !== mode) {
     cancelCurrencyOperation();
+    const previousKeypad = keypadMode;
     keypadMode = mode;
     const config = pageConfig(mode);
-    if ((!config.G && calc.model.fMode) || (!config.F && calc.model.gMode)) calc.resetKeypadShifts();
+    if (!isUsingLiveCalculator() && ((!config.G && calc.model.fMode) || (!config.F && calc.model.gMode))) calc.resetKeypadShifts();
     if (save) {
       try { localStorage.setItem(keypadModeStorage, mode); } catch {}
+    }
+    if (mirror && isUsingLiveCalculator() && mirrorPredictionReady) {
+      sendMirrorKey(-3, false, previousKeypad);
     }
     hArmed = hWithG = false;
   }
@@ -1471,7 +1574,7 @@ function edgeKeyAt(x, y) {
 }
 
 watch.addEventListener("pointerdown", event => {
-  if (keypadPointer || calc.model.fullscreen || !event.isPrimary || event.button !== 0 ||
+  if (keypadPointer || displayExpanded() || !event.isPrimary || event.button !== 0 ||
       document.querySelector(".conversion-editor[open]")) return;
   if (lcd.contains(event.target)) return;
   if (event.clientY < keypadViewport.getBoundingClientRect().top) {
@@ -1489,10 +1592,34 @@ watch.addEventListener("pointerdown", event => {
   if (code === null) return;
   held.add(code);
   syncKeys();
-  const choosingArgument = calc.model.awaitingFixDigit || RetroRPN.awaitingNumberedRegister(calc.model);
+  if (isUsingLiveCalculator() && !liveMirrorFrame) return;
+  const model = visibleCalculator().model;
+  const armed = isUsingLiveCalculator() && liveMirrorFrame ? mirrorShift.armed : hArmed;
+  const choosingArgument = model.awaitingFixDigit || RetroRPN.awaitingNumberedRegister(model);
   const command = choosingArgument ? null : holdCommand(code);
-  const editable = !choosingArgument && (shiftForKey(code) || (!hArmed && !calc.model.fMode && !calc.model.gMode));
-  if (editable || command !== null) {
+  const editable = !choosingArgument && (shiftForKey(code) || (!armed && !model.fMode && !model.gMode));
+  if (isUsingLiveCalculator() && (editable || command !== null)) {
+    pointer.timer = setTimeout(() => {
+      if (keypadPointer !== pointer || pointer.moved) return;
+      if (!editable) {
+        pointer.heldCommand = true;
+        sendMirrorKey(code, true);
+      } else if (command === null) {
+        pointer.heldCommand = true;
+        openAssignmentEditorFromHold(pointer);
+      } else {
+        // Wait for release on dual-purpose holds so opening the editor never executes a Watch action.
+        pointer.liveHoldReady = true;
+        pointer.timer = setTimeout(() => {
+          if (keypadPointer !== pointer || pointer.moved) return;
+          pointer.heldCommand = true;
+          openAssignmentEditorFromHold(pointer);
+        }, 1050);
+      }
+    }, 450);
+    return;
+  }
+  if (!isUsingLiveCalculator() && (editable || command !== null)) {
     pointer.timer = setTimeout(() => {
       if (keypadPointer !== pointer || pointer.moved) return;
       if (editable && command !== null) {
@@ -1560,11 +1687,12 @@ function endKeypadPointer(event) {
     if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) >= 22) {
       const next = KEYPAD_MODES.indexOf(keypadMode) + (dx < 0 ? 1 : -1);
       const count = KEYPAD_MODES.length;
-      selectKeypadPage(KEYPAD_MODES[(next + count) % count], next < 0 || next >= count ? next : null);
+      selectKeypadPage(KEYPAD_MODES[(next + count) % count], next < 0 || next >= count ? next : null, selected === null && !liveMirrorEnabled, true);
       return;
     }
     if (!pointer.moved && Math.hypot(dx, dy) <= keypadTapDrift && pointer.code !== null) {
-      userPress(pointer.code);
+      if (pointer.liveHoldReady) sendMirrorKey(pointer.code, true);
+      else userPress(pointer.code);
     }
   }
   moveKeypadTrack();
@@ -1599,7 +1727,9 @@ function stopStopwatch() {
   stopwatchElapsed = Math.floor(Math.max(0, performance.now() - stopwatchStarted));
   stopwatchStarted = null;
   cancelAnimationFrame(stopwatchFrame);
-  calc.pushStopwatchResult(stopwatchElapsed / 1000);
+  const seconds = stopwatchElapsed / 1000;
+  if (isUsingLiveCalculator()) sendMirrorKey(-4, false, undefined, seconds);
+  else calc.pushStopwatchResult(seconds);
   statePane = "stack";
   render();
   saveCalculatorState();
@@ -1634,7 +1764,8 @@ function endDisplayPress(event) {
       } else {
         showsPortrait = false;
         stopwatchElapsed = null;
-        calc.pressDisplay();
+        if (isUsingLiveCalculator()) mirrorDisplayExpanded = !mirrorDisplayExpanded;
+        else calc.pressDisplay();
         render();
       }
       return;
@@ -1664,10 +1795,11 @@ lcd.addEventListener("dragstart", event => event.preventDefault());
 lcd.addEventListener("pointerdown", startDisplayPress);
 
 function startDisplayPress(event) {
+  if (isUsingLiveCalculator() && !liveMirrorFrame) return;
   if (displayPress || !event.isPrimary || event.button !== 0 || showsSettings || showsOutpost ||
       event.target.closest(".credit-title, .portrait-howdy, .lcd-register-tabs, .lcd-storage-panel")) return;
   event.preventDefault();
-  const expanded = calc.model.fullscreen;
+  const expanded = displayExpanded();
   const press = {
     id: event.pointerId, x: event.clientX, y: event.clientY, expanded,
     author: expanded && !showsPortrait && !!event.target.closest(".credit-name"),
@@ -1756,7 +1888,7 @@ function layoutWatch() {
   const keypadWidth = Math.max(1, Math.round(size - inset * 2));
   const keyWidth = (keypadWidth - gap * 4) / 5;
   const keyGap = Math.max(2, keypadWidth * 0.012);
-  const full = calc.model.fullscreen;
+  const full = displayExpanded();
   const expandedStack = full && !showsSettings && !showsPortrait;
   const heightReferenceLabelWidth = full ? Math.min(28, Math.max(16, keypadWidth * 0.09)) : 0;
   const stackLabelWidth = Math.min(21, Math.max(12, keypadWidth * 0.07));
@@ -1836,6 +1968,7 @@ function glyphSource(glyph, ink, activeOnly = false) {
 }
 
 function savePreference(name, value) {
+  scheduleCompanionConfiguration();
   try {
     localStorage.setItem("retrorpn." + name, value ? "1" : "0");
   } catch (error) {
@@ -1845,7 +1978,10 @@ function savePreference(name, value) {
 
 function showSettings(open) {
   showsSettings = open;
-  if (!open && calc.model.fullscreen) calc.pressDisplay();
+  if (!open) {
+    if (isUsingLiveCalculator()) mirrorDisplayExpanded = false;
+    else if (calc.model.fullscreen) calc.pressDisplay();
+  }
   render();
   if (open) lcd.querySelector(".display-close")?.focus();
   else lcd.focus();
@@ -1858,6 +1994,7 @@ const DISPLAY_SETTINGS = [
     render();
   } },
   { label: "Contrast", preview: true, value: () => displayContrast === "Medium" ? "Med" : displayContrast, change: () => {
+    scheduleCompanionConfiguration();
     displayContrast = CONTRAST_LEVELS[(CONTRAST_LEVELS.indexOf(displayContrast) + 1) % CONTRAST_LEVELS.length];
     try { localStorage.setItem("retrorpn.contrast", displayContrast); }
     catch (error) { /* This visit can still use the selected contrast. */ }
@@ -1865,6 +2002,7 @@ const DISPLAY_SETTINGS = [
   } },
   { label: "Angles", value: () => calc.angleUnit, change: () => {
     const units = Object.keys(ANGLE_UNITS);
+    scheduleCompanionConfiguration();
     calc.angleUnit = units[(units.indexOf(calc.angleUnit) + 1) % units.length];
     try { localStorage.setItem("retrorpn.angleUnit", calc.angleUnit); }
     catch (error) { /* This visit can still use the selected unit. */ }
@@ -1968,7 +2106,7 @@ function visualRegister(row, rows) {
 }
 
 function inactiveSegmentOpacity(ink = false) {
-  return ink || displayContrast === "Low" ? 1 : displayContrast === "Medium" ? 0.75 : 0;
+  return ink || displayContrast === "Low" ? 1 : displayContrast === "Medium" ? 0.60 : 0;
 }
 
 function syncGlyph(cell, symbol, ink, inactiveOpacity) {
@@ -2007,10 +2145,11 @@ function stopwatchReadout() {
 function syncRows(root, rows, ink, registers) {
   const inactiveOpacity = inactiveSegmentOpacity(ink);
   const digitRows = root.querySelectorAll(".lcd-row");
+  const shownCalculator = visibleCalculator();
   for (let row = 0; row < rows; row += 1) {
     const register = visualRegister(row, rows);
     const stopwatch = root === lcd && rows === 1 ? stopwatchReadout() : null;
-    const readout = stopwatch ?? (registers ? calc.registerReadout(registers[row].value) : calc.readout(register));
+    const readout = stopwatch ?? (registers ? shownCalculator.registerReadout(registers[row].value) : shownCalculator.readout(register));
     const spelled = readout.map(cell => `${cell.glyph}${cell.dot ? "." : ""}`).join("");
     digitRows[row].dataset.word = RetroRPN.calculatorWord(spelled) || "";
     if (registers) {
@@ -2040,7 +2179,7 @@ function syncRows(root, rows, ink, registers) {
     }
     if (!ink && !registers && register === 0) {
       const marks = digitRows[row].querySelector(".annunciators");
-      marks.classList.toggle("fix-pending", calc.model.awaitingFixDigit);
+      marks.classList.toggle("fix-pending", shownCalculator.model.awaitingFixDigit);
       const images = marks.querySelectorAll("img");
       const names = annunciatorNames();
       for (let index = 0; index < names.length; index += 1) {
@@ -2060,11 +2199,12 @@ function createOutpost() {
   return outpostGame(() => {
     showsOutpost = false;
     showsPortrait = false;
-    if (calc.model.fullscreen) calc.pressDisplay();
+    if (isUsingLiveCalculator()) mirrorDisplayExpanded = false;
+    else if (calc.model.fullscreen) calc.pressDisplay();
     render();
   }, usesLed, () => {
-    stopwatchUnlocked = true;
-    try { localStorage.setItem(stopwatchStorage, "1"); } catch {}
+    unlockStopwatch();
+    configurationBridge?.postMessage({ _stopwatchUnlocked: "true" });
   }, stopwatchUnlocked);
 }
 
@@ -2079,7 +2219,8 @@ function prepareOutpost() {
 }
 
 function closeExpandedDisplay() {
-  if (calc.model.fullscreen) calc.pressDisplay();
+  if (isUsingLiveCalculator()) mirrorDisplayExpanded = false;
+  else if (calc.model.fullscreen) calc.pressDisplay();
   render();
   lcd.focus();
 }
@@ -2111,28 +2252,46 @@ function expandedRegisterTabs() {
 }
 
 function renderLcd() {
-  if (!calc.model.fullscreen) {
+  const expanded = displayExpanded();
+  const stopwatchLabel = displayPress?.ready ? "Stopwatch ready. Release to start." :
+    stopwatchStarted !== null ? "Stopwatch running" :
+    stopwatchElapsed !== null ? `Stopwatch, ${(Math.floor(stopwatchElapsed) / 1000).toFixed(3)} seconds` : null;
+  if (isUsingLiveCalculator() && !expanded) {
+    expandedPane = "main";
+    lcd.classList.toggle("led-display", usesLed);
+    lcd.classList.toggle("stopwatch", stopwatchLabel !== null);
+    lcd.dataset.contrast = displayContrast.toLowerCase();
+    lcd.classList.toggle("has-h", isAdvanced());
+    lcd.setAttribute("role", liveMirrorFrame ? "button" : "region");
+    lcd.tabIndex = liveMirrorFrame ? 0 : -1;
+    lcd.setAttribute("aria-label", stopwatchLabel ?? (liveMirrorFrame ? "Live Apple Watch display, show registers" : "Waiting for Apple Watch"));
+    if (lcd.dataset.view !== "watch-mirror") {
+      lcd.dataset.view = "watch-mirror";
+      lcd.replaceChildren(lcdStack(1, false));
+    }
+    syncRows(lcd, 1, false);
+    return;
+  }
+  if (!expanded) {
     showsPortrait = false;
     showsOutpost = false;
     showsSettings = false;
     expandedPane = "main";
   }
-  const registers = calc.model.fullscreen ? registerEntries(expandedPane, calc.model) : null;
-  const rows = registers?.length ?? (calc.model.fullscreen ? 5 : 1);
+  const registers = expanded ? registerEntries(expandedPane, visibleCalculator().model) : null;
+  const rows = registers?.length ?? (expanded ? 5 : 1);
   const stackView = expandedPane === "main" ? (stackXOnTop ? "stack-x" : "stack-t") : `stack-${expandedPane}`;
-  const view = showsSettings ? "settings" : showsOutpost ? "outpost" : showsPortrait ? "portrait" : (calc.model.fullscreen ? stackView : "x");
+  const view = showsSettings ? "settings" : showsOutpost ? "outpost" : showsPortrait ? "portrait" : (expanded ? stackView : "x");
   lcd.classList.toggle("led-display", usesLed);
   lcd.dataset.contrast = displayContrast.toLowerCase();
   lcd.classList.toggle("has-h", isAdvanced());
   const timing = displayPress?.ready || stopwatchStarted !== null || stopwatchElapsed !== null;
   lcd.classList.toggle("stopwatch", timing);
-  lcd.setAttribute("role", calc.model.fullscreen ? "region" : "button");
+  lcd.setAttribute("role", expanded ? "region" : "button");
   lcd.tabIndex = showsSettings || showsPortrait ? -1 : 0;
-  const stopwatchLabel = displayPress?.ready ? "Stopwatch ready. Release to start." :
-    stopwatchStarted !== null ? "Stopwatch running" :
-    stopwatchElapsed !== null ? `Stopwatch, ${(Math.floor(stopwatchElapsed) / 1000).toFixed(3)} seconds` : null;
+
   const fixLabel = view === "x" && calc.model.awaitingFixDigit ? "FIX, choose decimal places" : null;
-  lcd.setAttribute("aria-label", stopwatchLabel ?? fixLabel ?? (showsSettings ? "Display settings" : showsOutpost ? "Outpost" : showsPortrait ? "Portrait saying Howdy!" : calc.model.fullscreen ? "Expanded calculator display" : "Display, show the stack"));
+  lcd.setAttribute("aria-label", stopwatchLabel ?? fixLabel ?? (showsSettings ? "Display settings" : showsOutpost ? "Outpost" : showsPortrait ? "Portrait saying Howdy!" : expanded ? "Expanded calculator display" : "Display, show the stack"));
   if (view === "portrait" && lcd.dataset.view?.startsWith("stack-") && portraitLayer?.parentElement === lcd) {
     lcd.dataset.view = view;
     for (const child of lcd.children) child.inert = child !== portraitLayer;
@@ -2160,22 +2319,22 @@ function renderLcd() {
       return;
     } else {
       const readout = lcdStack(rows, false, registers);
-      if (calc.model.fullscreen) lcd.append(expandedRegisterTabs());
-      if (calc.model.fullscreen && expandedPane === "storage") {
+      if (expanded) lcd.append(expandedRegisterTabs());
+      if (expanded && expandedPane === "storage") {
         readout.classList.add("lcd-storage-rows");
         readout.setAttribute("role", "region");
         readout.setAttribute("aria-label", "Numbered storage registers");
-        lcd.append(storageScroller(readout));
+        lcd.append(storageScroller(readout, closeExpandedDisplay));
       } else {
         lcd.append(readout);
       }
-      if (calc.model.fullscreen) {
+      if (expanded) {
         const credit = document.createElement("div");
         credit.className = "credit";
         const version = document.createElement("button");
         version.type = "button";
         version.className = "credit-title";
-        const release = document.querySelector('meta[name="retrorpn-version"]').content;
+        const release = window.retroRPNBundleVersion ?? document.querySelector('meta[name="retrorpn-version"]').content;
         version.setAttribute("aria-label", `Settings, RetroRPN ${release}`);
         version.addEventListener("click", () => showSettings(true));
         const gear = document.createElement("span");
@@ -2339,18 +2498,20 @@ function drawPortrait(canvas) {
 }
 
 function annunciatorNames() {
-  const model = calc.model;
+  const model = visibleCalculator().model;
+  const armed = isUsingLiveCalculator() && liveMirrorFrame ? mirrorShift.armed : hArmed;
+  const withG = isUsingLiveCalculator() && liveMirrorFrame ? mirrorShift.withG : hWithG;
   return [
     model.recMode ? "sym_rec" : "sym_rec_none",
-    hArmed ? "sym_h" : "sym_h_none",
-    model.fMode || hWithG ? "sym_g" : "sym_g_none",
+    armed ? "sym_h" : "sym_h_none",
+    model.fMode || withG ? "sym_g" : "sym_g_none",
     model.gMode ? "sym_f" : "sym_f_none",
     model.editing ? "sym_editing" : "sym_editing_none",
   ];
 }
 
-function hKeyCommand(mode, code) {
-  if (code !== H_KEY || !calc.model.gMode || calc.model.fMode || hArmed) return undefined;
+function hKeyCommand(mode, code, model, armed) {
+  if (code !== H_KEY || !model.gMode || model.fMode || armed) return undefined;
   return (keyAssignments[assignmentKey(mode, code)] ?? defaultAssignments(mode, code)).F;
 }
 
@@ -2361,16 +2522,20 @@ function hasLetterMacros(mode) {
 }
 
 function activeShiftFace(mode, code, units, key) {
-  if (calc.model.awaitingFixDigit) return { label: RetroRPN.fixChoiceLabel(code) ?? "", ink: "primary" };
-  if (calc.model.numberedMemoryAction) {
-    return { label: RetroRPN.registerChoiceLabel(code, calc.model.numberedMemoryAction) ?? "", ink: "primary" };
+  const model = visibleCalculator().model;
+  const armed = isUsingLiveCalculator() && liveMirrorFrame ? mirrorShift.armed : hArmed;
+  const withG = isUsingLiveCalculator() && liveMirrorFrame ? mirrorShift.withG : hWithG;
+  if (model.awaitingFixDigit) return { label: RetroRPN.fixChoiceLabel(code) ?? "", ink: "primary" };
+  if (model.numberedMemoryAction) {
+    return { label: RetroRPN.registerChoiceLabel(code, model.numberedMemoryAction) ?? "", ink: "primary" };
   }
-  const { fMode, gMode, recMode } = calc.model;
+  const { fMode, gMode, recMode } = model;
   if (!editableKey(code)) {
-    const command = hKeyCommand(mode, code);
+    const command = code === H_KEY && gMode && !fMode && !armed
+      ? (keyAssignments[assignmentKey(mode, code)] ?? defaultAssignments(mode, code)).F : undefined;
     if (command != null) return { label: functionLegend(command), ink: "f" };
-    const cue = code === 4 && gMode && !fMode && !hArmed && hasLetterMacros(mode) ? "iterate"
-      : code === 9 && fMode && !gMode && recMode && !hArmed ? "stop"
+    const cue = code === 4 && gMode && !fMode && !armed && hasLetterMacros(mode) ? "iterate"
+      : code === 9 && fMode && !gMode && recMode && !armed ? "stop"
       : "";
     return { label: key.querySelector(".title").textContent, ink: "shift", cue, rail: true };
   }
@@ -2379,15 +2544,15 @@ function activeShiftFace(mode, code, units, key) {
   const both = fMode && gMode;
   const factory = defaultAssignments(mode, code);
   const assignments = custom ?? factory;
-  const slot = hArmed ? (hWithG ? "GH" : "H") : (fMode ? "G" : "F");
+  const slot = armed ? (withG ? "GH" : "H") : (fMode ? "G" : "F");
   const ink = slot === "G" || slot === "GH" ? "g" : slot === "F" ? "f" : "h";
-  if (!hArmed && assignments.Macro != null) {
+  if (!armed && assignments.Macro != null) {
     const cue = both ? "iterate" : fMode ? "play" : recMode ? "stop" : "record";
     return { label: macroLetter(assignments.Macro), ink: "program", cue };
   }
-  if (both && !hArmed) return { label: "", ink };
+  if (both && !armed) return { label: "", ink };
   const command = assignments[slot];
-  if (mode === "Conversions" && !both && !hArmed && !custom && CONVERSIONS.some(([id]) => id === code)) {
+  if (mode === "Conversions" && !both && !armed && !custom && CONVERSIONS.some(([id]) => id === code)) {
     return { label: key.querySelector(slot === "G" ? ".f-lab" : ".g-lab").textContent, ink };
   }
   if (command != null) {
@@ -2395,7 +2560,7 @@ function activeShiftFace(mode, code, units, key) {
     const label = inverse[command] ?? (mode === "Financial" && !custom ? factoryLegend(mode, command) : functionLegend(command, assignments, {}, slot, units));
     return { label, ink, hold: assignedHold(code, slot, assignments) != null };
   }
-  return { label: hArmed && !hWithG && !custom && mode === "Advanced" ? key.querySelector(".title")?.textContent ?? "ENTER" : "", ink };
+  return { label: armed && !withG && !custom && mode === "Advanced" ? key.querySelector(".title")?.textContent ?? "ENTER" : "", ink };
 }
 
 function shiftFaceCue(cue) {
@@ -2405,7 +2570,9 @@ function shiftFaceCue(cue) {
 }
 
 function renderShiftFaces() {
-  const active = shiftLabels && (calc.model.fMode || calc.model.gMode || hArmed || calc.model.awaitingFixDigit || calc.model.numberedMemoryAction);
+  const model = visibleCalculator().model;
+  const active = shiftLabels && (model.fMode || model.gMode || (isUsingLiveCalculator() && liveMirrorFrame ? mirrorShift.armed : hArmed) ||
+    model.awaitingFixDigit || model.numberedMemoryAction);
   const visible = keypadPages.find(page => page.mode === keypadMode);
   const pages = new Set(keypadTrack.querySelectorAll(".keypad.shift-faces"));
   if (active && visible) pages.add(visible.element);
@@ -2557,7 +2724,8 @@ function lcdStack(rows, ink, registers) {
     row.className = "lcd-row";
     const digits = document.createElement("div");
     digits.className = "digits";
-    const line = registers ? calc.registerReadout(registers[slot].value) : calc.readout(register);
+    const shownCalculator = visibleCalculator();
+    const line = registers ? shownCalculator.registerReadout(registers[slot].value) : shownCalculator.readout(register);
     for (const cell of line) {
       const box = document.createElement("div");
       box.className = "cell";
@@ -2613,13 +2781,16 @@ function fitReadout(readout) {
   const style = getComputedStyle(readout);
   const padX = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
   const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
-  const width = Math.max(1, readout.clientWidth - padX);
+  const storage = readout.querySelector(".lcd-storage-panel");
+  const railWidth = storage?.querySelector(".lcd-storage-controls").offsetWidth ?? 0;
+  const width = Math.max(1, readout.clientWidth - padX - railWidth);
   const innerHeight = readout.clientHeight - padY;
   const labelWidth = Math.min(28, Math.max(16, width * 0.09));
-  const rows = Math.max(1, readout.querySelectorAll(".lcd-row").length);
+  const rows = storage ? 6 : Math.max(1, readout.querySelectorAll(".lcd-row").length);
   let cellWidth = (width - labelWidth - 2) / DISPLAY_CELL_COUNT;
   if (innerHeight > 8) {
-    const cellFromHeight = ((innerHeight - (rows - 1)) / rows) * (43 / 53);
+    const gap = storage ? 3 : 1;
+    const cellFromHeight = ((innerHeight - (rows - 1) * gap) / rows) * (43 / 53);
     cellWidth = Math.min(cellWidth, cellFromHeight);
   }
   cellWidth = Math.max(1, cellWidth);
@@ -2646,7 +2817,7 @@ function registerEntries(pane, model) {
 let statePane = "stack";
 
 function renderState() {
-  const model = calc.model;
+  const model = visibleCalculator().model;
   const root = document.getElementById("state");
   const scroll = root.scrollTop;
   let card = root.querySelector(":scope > .state-card");
@@ -2667,6 +2838,7 @@ function renderState() {
         if (statePane === pane[0]) return;
         statePane = pane[0];
         renderState();
+        censorAudience();
       };
       tab.addEventListener("pointerdown", (event) => {
         event.preventDefault();
@@ -2694,8 +2866,8 @@ function renderState() {
     live.remove();
   }
   const body = card.querySelector(".state-body");
-    const order = stackXOnTop ? "x" : "t";
-    if (statePane === "stack" || statePane === "stats" || statePane === "tvm") {
+  const order = stackXOnTop ? "x" : "t";
+  if (statePane !== "macros") {
     const registers = registerEntries(statePane, model);
     const rows = registers?.length ?? 5;
     let readout = body.querySelector(":scope > .stack-readout");
@@ -2706,30 +2878,19 @@ function renderState() {
       readout.className = "stack-readout";
       readout.dataset.order = order;
       body.append(readout);
-      readout.append(lcdStack(rows, true, registers));
+      const digits = lcdStack(rows, true, registers);
+      if (statePane === "storage") {
+        digits.classList.add("lcd-storage-rows");
+        digits.setAttribute("role", "region");
+        digits.setAttribute("aria-label", "Numbered storage registers");
+        digits.tabIndex = 0;
+        readout.append(storageScroller(digits));
+      } else {
+        readout.append(digits);
+      }
       fitReadout(readout);
     }
     syncRows(readout, rows, true, registers);
-  } else if (statePane === "storage") {
-    const values = model.numberedRegisters.map(value => displayValue(value, model.fixedDecimals));
-    const signature = values.join(",");
-    if (body.dataset.pane !== statePane || body.dataset.signature !== signature) {
-      const list = document.createElement("dl");
-      list.className = "storage-registers";
-      list.setAttribute("aria-label", "Numbered storage registers");
-      values.forEach((value, index) => {
-        const row = document.createElement("div");
-        const label = document.createElement("dt");
-        label.textContent = index;
-        const contents = document.createElement("dd");
-        contents.textContent = value;
-        row.append(label, contents);
-        list.append(row);
-      });
-      body.replaceChildren(list);
-      body.dataset.pane = statePane;
-      body.dataset.signature = signature;
-    }
   } else {
     const signature = model.programs.map((program) => program.join(",")).join("|")
       + (model.recMode ? ":" + model.progNum : "")
@@ -2743,6 +2904,7 @@ function renderState() {
       model.programs.forEach((program, index) => {
         const row = document.createElement("div");
         row.className = "macro";
+        if (isUsingLiveCalculator() && liveMirrorFrame && model.recMode && model.progNum === index) row.dataset.liveRecording = "true";
         const title = document.createElement("div");
         title.className = "macro-name" + (model.recMode && model.progNum === index ? " live" : "");
         title.textContent = macroLetter(index);
@@ -2760,6 +2922,11 @@ function renderState() {
         macros.append(row);
       });
       body.append(macros);
+      if (isUsingLiveCalculator() && liveMirrorFrame && model.recMode) {
+        body.querySelector('[data-live-recording="true"] .keys')?.lastElementChild
+          ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+        return;
+      }
     }
   }
   root.scrollTop = scroll;
@@ -2960,11 +3127,12 @@ for (const button of panelButtons) {
 function endPractice() {
   if (!selected) return;
   stopPlay();
-  calc.restore(personalSnapshot);
+  if (!configurationBridge) calc.restore(personalSnapshot);
   selected = null;
   stepIndex = 0;
-  hArmed = hWithG = false;
-  if (personalKeypad && KEYPAD_MODES.includes(personalKeypad)) selectKeypadPage(personalKeypad, null, false);
+  if (!configurationBridge) hArmed = hWithG = false;
+  const resumeKeypad = configurationBridge ? null : personalKeypad;
+  if (resumeKeypad && KEYPAD_MODES.includes(resumeKeypad)) selectKeypadPage(resumeKeypad, null, false);
   else render();
   personalKeypad = null;
   syncProblems();
@@ -3101,7 +3269,7 @@ function problemCard(problem) {
         while (stepIndex <= index) {
           if (generation !== stepGeneration) return;
           if (takeStep()) break;
-          await calc.whenIdle();
+          await visibleCalculator().whenIdle();
         }
         if (generation !== stepGeneration) return;
         render();
@@ -3127,7 +3295,7 @@ function problemCard(problem) {
       return;
     }
     if (selected !== problem) choose(problem);
-    if (stepIndex === 0 || stepIndex >= tokens.length) {
+    if (stepIndex >= tokens.length || (!configurationBridge && stepIndex === 0)) {
       replaceCalc();
       stepIndex = 0;
       render();
@@ -3200,6 +3368,7 @@ function choose(problem, restart = false) {
   if (selected === problem && !restart) return;
   if (!selected) personalKeypad = keypadMode;
   selected = problem;
+  paintedLiveShift = "";
   stepIndex = 0;
   replaceCalc();
 }
@@ -3234,7 +3403,20 @@ function practiceTokens(problem) {
   return tokens;
 }
 
-function pressPracticeCode(token, code) {
+function pressPracticeCode(token, code, index) {
+  if (configurationBridge) {
+    const physical = token.keys?.[index] ?? code;
+    const input = physical === EXPONENT_KEY ? 14 : physical;
+    if (isUsingLiveCalculator()) sendMirrorKey(input, physical === EXPONENT_KEY);
+    else {
+      const shifts = { armed: hArmed, withG: hWithG };
+      applyPhysicalKey(calc, keypadMode, physical, shifts, false,
+        (config, reverse, key) => applyConfiguredConversion(key, config, reverse));
+      hArmed = shifts.armed;
+      hWithG = shifts.withG;
+    }
+    return;
+  }
   // Shift-key flashes demonstrate the gesture. The final code runs the factory operation.
   if (code === null && token.keys?.length > 1) return;
   if (token.conversion) calc.pressConversion(token.conversion);
@@ -3247,7 +3429,7 @@ function takeStep() {
   if (stepIndex >= tokens.length) return;
   const token = tokens[stepIndex];
   stepIndex += 1;
-  for (const code of token.codes) pressPracticeCode(token, code);
+  token.codes.forEach((code, index) => pressPracticeCode(token, code, index));
   flash(token.keys?.at(-1) ?? token.codes.at(-1));
   const continuous = selected.continuous && stepIndex === tokens.length;
   if (continuous) playTimer = 1;
@@ -3268,7 +3450,7 @@ function beginChord(done) {
   const codes = token.codes;
   const continuous = selected.continuous && stepIndex === tokens.length - 1;
   const generation = stepGeneration;
-  chordMark = {
+  chordMark = configurationBridge ? null : {
     stepIndex,
     pastLength: calc.past.length,
     pastKeyLength: calc.pastKeys.length,
@@ -3279,7 +3461,7 @@ function beginChord(done) {
   const down = () => {
     if (generation !== stepGeneration) return;
     const code = codes[index];
-    pressPracticeCode(token, code);
+    pressPracticeCode(token, code, index);
     const last = index === codes.length - 1;
     const proceed = () => {
       if (generation !== stepGeneration) return;
@@ -3299,7 +3481,7 @@ function beginChord(done) {
       playTimer = 1;
       proceed();
     } else {
-      Promise.resolve(calc.whenIdle()).then(proceed);
+      Promise.resolve(visibleCalculator().whenIdle()).then(proceed);
     }
   };
   const up = () => {
@@ -3365,6 +3547,16 @@ function stopPlay() {
 
 function replaceCalc() {
   cancelCurrencyOperation();
+  if (configurationBridge) {
+    const page = selected?.page ?? "Classic";
+    if (KEYPAD_MODES.includes(page)) selectKeypadPage(page, null, !liveMirrorEnabled, true);
+    if (isUsingLiveCalculator()) sendMirrorKey(-5);
+    else {
+      hArmed = hWithG = false;
+      applyResolvedKey(calc, ADVANCED_FUNCTION_BASE + 22);
+    }
+    return;
+  }
   calc.cancelRepeat();
   calc.repeatArmed = false;
   const fresh = new RPNCalculator();
@@ -3393,9 +3585,10 @@ function assignedHold(code, shift, assignments) {
   return null;
 }
 
-function holdCommand(code) {
-  if (!editableKey(code) || (calc.model.fMode && calc.model.gMode && !hArmed)) return null;
-  const shift = hArmed ? (hWithG ? "GH" : "H") : calc.model.fMode ? "G" : calc.model.gMode ? "F" : null;
+function holdCommand(code, model = visibleCalculator().model, armed = isUsingLiveCalculator() && liveMirrorFrame ? mirrorShift.armed : hArmed,
+                     withG = isUsingLiveCalculator() && liveMirrorFrame ? mirrorShift.withG : hWithG) {
+  if (!editableKey(code) || (model.fMode && model.gMode && !armed)) return null;
+  const shift = armed ? (withG ? "GH" : "H") : model.fMode ? "G" : model.gMode ? "F" : null;
   const current = keyAssignments[assignmentKey(keypadMode, code)] ?? defaultAssignments(keypadMode, code);
   return assignedHold(code, shift, current);
 }
@@ -3514,139 +3707,307 @@ function applyConfiguredConversion(code, config, reverse = calc.model.gMode) {
   });
 }
 
+let paintedLiveShift = "";
+let mirrorReplayBlocked = false;
+let mirrorInputKeypad = null;
+
+function paintLiveCalculation() {
+  if (!isUsingLiveCalculator()) return;
+  scheduleLiveCheckpoint();
+  const model = mirrorCalculator.model;
+  const shift = [keypadMode, model.fMode, model.gMode, mirrorShift.armed, mirrorShift.withG,
+    model.recMode, model.awaitingFixDigit, model.numberedMemoryAction].join("/");
+  if (paintedLiveShift !== shift) {
+    paintedLiveShift = shift;
+    renderShiftFaces();
+  }
+  if (model.recMode) statePane = "macros";
+  renderLcd();
+  renderState();
+  censorAudience();
+}
+
+function applyMirrorConversion(config, reverse, key) {
+  if (config.category === "Currency" && !config.manual &&
+      (!Number.isFinite(config.rate) || Date.now() - (config.fetched ?? 0) >= rateLifetime)) {
+    configuredConversions[key] ??= config;
+    if (!pendingCurrencyRefreshes.has(config)) {
+      refreshCurrency(key, config, true)?.then(updated => {
+        if (!updated || !liveMirrorFrame || !pendingMirrorInputs.length) return;
+        replayMirrorInputs();
+        paintLiveCalculation();
+      });
+    }
+    return false;
+  }
+  mirrorCalculator.pressConversion(conversionRecipe(config, reverse));
+  return true;
+}
+
+function applyMirrorInput(input) {
+  const { code, held, keypad, randomValues } = input;
+  input.expectedStored = undefined;
+  input.changedStorage = false;
+  if (code === -3) {
+    mirrorInputKeypad = keypad;
+    mirrorShift.armed = mirrorShift.withG = false;
+    const page = pageConfig(keypad);
+    if ((!page.G && mirrorCalculator.model.fMode) || (!page.F && mirrorCalculator.model.gMode)) {
+      mirrorCalculator.resetKeypadShifts();
+    }
+    input.expectedStored = mirrorCalculator.model.stored;
+    return true;
+  }
+  if (mirrorInputKeypad !== keypad) return false;
+  if (code === -5) {
+    mirrorShift.armed = mirrorShift.withG = false;
+    applyResolvedKey(mirrorCalculator, ADVANCED_FUNCTION_BASE + 22);
+    return true;
+  }
+  if (code === -4) {
+    mirrorCalculator.pushStopwatchResult(input.stopwatchSeconds);
+    return true;
+  }
+  const beforeShift = { ...mirrorShift };
+  const beforeStored = mirrorCalculator.model.stored;
+  let draw = 0;
+  mirrorCalculator.randomSource = () => {
+    const index = draw++;
+    return randomValues[index] ?? (randomValues[index] = Math.random());
+  };
+  let applied;
+  if (code === -1 || code === -2) {
+    applied = code === -1 ? mirrorCalculator.undo() : mirrorCalculator.redo();
+  } else if (held) {
+    const model = mirrorCalculator.model;
+    const command = model.awaitingFixDigit || model.numberedMemoryAction
+      ? null : holdCommand(code, model, mirrorShift.armed, mirrorShift.withG);
+    applied = command == null || applyResolvedKey(mirrorCalculator, command, applyMirrorConversion);
+    if (command != null && applied) mirrorShift.armed = mirrorShift.withG = false;
+  } else {
+    applied = applyPhysicalKey(mirrorCalculator, keypad, code, mirrorShift, false, applyMirrorConversion);
+  }
+  if (applied === false) {
+    Object.assign(mirrorShift, beforeShift);
+  } else {
+    input.expectedStored = mirrorCalculator.model.stored;
+    input.changedStorage = !Object.is(beforeStored, input.expectedStored);
+  }
+  return applied !== false;
+}
+
+function replayMirrorInputs() {
+  const { model, hArmed, hWithG, undo, redo } = liveMirrorFrame;
+  const withPrograms = state => ({
+    ...state,
+    fullscreen: false,
+    programs: personalSnapshot.programs.map((program, index) =>
+      index === state.progNum ? state.programs[index] : program)
+  });
+  replayingMirrorInputs = true;
+  try {
+    mirrorCalculator.restore(withPrograms(model));
+    if (undo) mirrorCalculator.past.push(withPrograms(undo));
+    if (redo) mirrorCalculator.future.push(withPrograms(redo));
+    mirrorCalculator.angleUnit = calc.angleUnit;
+    mirrorInputKeypad = liveMirrorFrame.keypad;
+    mirrorShift.armed = hArmed ?? false;
+    mirrorShift.withG = hWithG ?? false;
+    mirrorReplayBlocked = !mirrorPredictionReady || pendingMirrorInputs.some(input => !applyMirrorInput(input));
+  } finally {
+    replayingMirrorInputs = false;
+  }
+}
+
+function sendMirrorKey(code, held = false, previousKeypad, stopwatchSeconds) {
+  if (!isUsingLiveCalculator() || !liveMirrorFrame || !configurationBridge) return;
+  const sequence = ++mirrorInputSequence;
+  if (mirrorPredictionReady || code === -4) {
+    const input = { sequence, code, held, keypad: keypadMode, previousKeypad, stopwatchSeconds, sentAt: Date.now(),
+      watchRevision: liveMirrorFrame.watchRevision, randomValues: [] };
+    pendingMirrorInputs.push(input);
+    if (!mirrorReplayBlocked) {
+      replayingMirrorInputs = true;
+      try { mirrorReplayBlocked = !applyMirrorInput(input); }
+      finally { replayingMirrorInputs = false; }
+    }
+    paintLiveCalculation();
+  }
+  publishLiveSyncStatus("pending");
+  transmitMirrorInputs({ sequence, code, held });
+}
+
+function transmitMirrorInputs(fallback) {
+  const swipe = pendingMirrorInputs.findIndex(input => input.code === -3);
+  const batch = swipe === -1 ? pendingMirrorInputs : pendingMirrorInputs.slice(0, swipe + 1);
+  const latest = batch.at(-1) ?? fallback;
+  if (!latest) return;
+  const pending = batch.map(({ sequence, code, held, keypad, previousKeypad, watchRevision, randomValues, stopwatchSeconds }) =>
+    ({ sequence, code, held, keypad, previousKeypad, watchRevision, randomValues: randomValues ?? [], stopwatchSeconds }));
+  configurationBridge.postMessage({
+    _liveKey: String(latest.code), _held: String(latest.held), _inputSequence: String(latest.sequence),
+    _pendingKeys: JSON.stringify(pending)
+  })?.catch?.(() => {});
+}
+
+window.rejectRetroRPNLiveInput = function (sequence) {
+  if (!sequence) {
+    if (liveMirrorEnabled && liveMirrorFrame && !offlineBaseline && pendingMirrorInputs.length) {
+      preserveLiveCalculation();
+      render();
+    }
+    mirrorPredictionReady = false;
+    pendingMirrorFrame = null;
+    pendingMirrorInputs = [];
+    publishLiveSyncStatus("waiting");
+  } else {
+    pendingMirrorInputs = pendingMirrorInputs.filter(input => input.sequence !== sequence);
+  }
+  if (!liveMirrorFrame) return;
+  replayMirrorInputs();
+  paintLiveCalculation();
+};
+
 function userPress(code) {
+  if (isUsingLiveCalculator()) {
+    if (code === EXPONENT_KEY) sendMirrorKey(14, true);
+    else if ((code >= 0 && code <= 18) || code === H_KEY) sendMirrorKey(code);
+    return;
+  }
   if (stopwatchStarted !== null) { stopStopwatch(); return; }
   stopwatchElapsed = null;
   cancelCurrencyOperation();
   if (code === H_KEY && (!isAdvanced() || calc.model.fullscreen)) return;
   stopPlay();
+  const shiftState = { armed: hArmed, withG: hWithG };
+  let conversion;
+  applyPhysicalKey(calc, keypadMode, code, shiftState, selected !== null, (config, reverse, key) => {
+    conversion = { config, reverse, key };
+    return true;
+  });
+  hArmed = shiftState.armed;
+  hWithG = shiftState.withG;
+  if (conversion) return applyConfiguredConversion(conversion.key, conversion.config, conversion.reverse);
+  render();
+}
+
+function applyResolvedKey(calculator, command, convert) {
+  const reference = conversionReference(command);
+  const config = reference && (configuredConversions[reference.key] ?? defaultConversionChoice(reference.key));
+  if (config) return convert(config, reference.reverse, reference.key);
+  calculator.press(Math.floor(command / 5), command % 5);
+  return true;
+}
+
+function applyPhysicalKey(calc, keypad, code, shiftState, practicing, convert) {
+  if (code === H_KEY && !pageConfig(keypad).H) return;
   if (calc.model.awaitingFixDigit && !calc.model.fullscreen) {
     if (RetroRPN.fixChoiceLabel(code) !== null) {
       calc.press(Math.floor(code / 5), code % 5);
-      render();
     }
     return;
   }
   if (!calc.model.fullscreen && RetroRPN.awaitingNumberedRegister(calc.model)) {
     if (RetroRPN.registerChoiceLabel(code) !== null) {
       calc.press(Math.floor(code / 5), code % 5);
-      render();
     }
     return;
   }
   const shift = shiftForKey(code);
-  if (!calc.model.fullscreen && shift && !pageConfig(keypadMode)[shift]) return;
-  const tap = selected === null && !calc.model.fullscreen && !hArmed && !calc.model.fMode && !calc.model.gMode && !calc.model.numberedMemoryAction
-    ? keyAssignments[assignmentKey(keypadMode, code)]?.Tap : undefined;
-  if (tap != null) {
-    const reference = conversionReference(tap);
-    const config = reference && (configuredConversions[reference.key] ?? defaultConversionChoice(reference.key));
-    if (config) return applyConfiguredConversion(reference.key, config, reference.reverse);
-    calc.press(Math.floor(tap / 5), tap % 5);
-    render();
-    return;
-  }
-  const hCommand = hKeyCommand(keypadMode, code);
+  if (!calc.model.fullscreen && shift && !pageConfig(keypad)[shift]) return;
+  const tap = !practicing && !calc.model.fullscreen && !shiftState.armed && !calc.model.fMode && !calc.model.gMode && !calc.model.numberedMemoryAction
+    ? keyAssignments[assignmentKey(keypad, code)]?.Tap : undefined;
+  if (tap != null) return applyResolvedKey(calc, tap, convert);
+  const hCommand = hKeyCommand(keypad, code, calc.model, shiftState.armed);
   if (hCommand != null) {
-    hArmed = hWithG = false;
-    const reference = conversionReference(hCommand);
-    const config = reference && (configuredConversions[reference.key] ?? defaultConversionChoice(reference.key));
-    if (config) return applyConfiguredConversion(reference.key, config, reference.reverse);
-    calc.press(Math.floor(hCommand / 5), hCommand % 5);
-    render();
-    return;
+    shiftState.armed = shiftState.withG = false;
+    return applyResolvedKey(calc, hCommand, convert);
   }
   if (code === H_KEY) {
     if (calc.model.fMode && calc.model.gMode) return;
-    if (hArmed) {
-      const keepG = hWithG && !calc.model.fMode;
-      hArmed = hWithG = false;
+    if (shiftState.armed) {
+      const keepG = shiftState.withG && !calc.model.fMode;
+      shiftState.armed = shiftState.withG = false;
       if (keepG) calc.press(0, 4);
     } else {
-      hArmed = true;
-      hWithG = calc.model.fMode;
+      shiftState.armed = true;
+      shiftState.withG = calc.model.fMode;
     }
-    render();
     return;
   }
-  if (hArmed && code === 4) {
-    hWithG = !hWithG;
-    if (!hWithG && calc.model.fMode) calc.press(0, 4);
-    render();
+  if (shiftState.armed && code === 4) {
+    shiftState.withG = !shiftState.withG;
+    if (!shiftState.withG && calc.model.fMode) calc.press(0, 4);
     return;
   }
-  if (hArmed && code === 9) {
-    hArmed = hWithG = false;
+  if (shiftState.armed && code === 9) {
+    shiftState.armed = shiftState.withG = false;
     calc.press(1, 4);
-    render();
     return;
   }
-  if (!calc.model.fullscreen && code === 4 && calc.model.gMode && !calc.model.fMode && !hasLetterMacros(keypadMode)) {
+  if (!calc.model.fullscreen && code === 4 && calc.model.gMode && !calc.model.fMode && !hasLetterMacros(keypad)) {
     // Record a standalone G selection so playback does not depend on the keypad.
     calc.press(50, 4);
-    render();
     return;
   }
-  if (!calc.model.fullscreen && calc.model.fMode && calc.model.gMode && !hArmed && editableKey(code)) {
-    const key = keyAssignments[assignmentKey(keypadMode, code)] ?? defaultAssignments(keypadMode, code);
+  if (!calc.model.fullscreen && calc.model.fMode && calc.model.gMode && !shiftState.armed && editableKey(code)) {
+    const key = keyAssignments[assignmentKey(keypad, code)] ?? defaultAssignments(keypad, code);
     const command = key.Macro == null ? 115 : 360 + key.Macro;
     calc.press(Math.floor(command / 5), command % 5);
-    render();
     return;
   }
-  const custom = keyAssignments[assignmentKey(keypadMode, code)];
-  if (!calc.model.fullscreen && custom && ((hArmed && code !== H_KEY) || calc.model.fMode || calc.model.gMode)) {
-    const slot = hArmed ? (hWithG ? "GH" : "H") : calc.model.fMode ? "G" : "F";
-    let command = !hArmed && custom.Macro != null ?
+  const custom = keyAssignments[assignmentKey(keypad, code)];
+  if (!calc.model.fullscreen && custom && ((shiftState.armed && code !== H_KEY) || calc.model.fMode || calc.model.gMode)) {
+    const slot = shiftState.armed ? (shiftState.withG ? "GH" : "H") : calc.model.fMode ? "G" : "F";
+    let command = !shiftState.armed && custom.Macro != null ?
       (calc.model.fMode ? 300 : 330) + custom.Macro : assignmentCommand(custom, slot) ?? 115;
-    hArmed = hWithG = false;
+    shiftState.armed = shiftState.withG = false;
     const reference = conversionReference(command);
     if (reference) {
       const config = configuredConversions[reference.key] ?? defaultConversionChoice(reference.key);
-      if (config) return applyConfiguredConversion(reference.key, config, reference.reverse);
+      if (config) return convert(config, reference.reverse, reference.key);
       command = 115;
     }
     calc.press(Math.floor(command / 5), command % 5);
-    render();
     return;
   }
-  if (!calc.model.fullscreen && keypadMode === "Conversions" && calc.model.fMode !== calc.model.gMode) {
+  if (!calc.model.fullscreen && keypad === "Conversions" && calc.model.fMode !== calc.model.gMode) {
     if (code === PERCENT_KEY) {
       const command = calc.model.fMode ? PERCENT_CHANGE_KEY : ADVANCED_FUNCTION_BASE + 24;
       calc.press(Math.floor(command / 5), command % 5);
-      render();
       return;
     }
     const index = CONVERSIONS.findIndex(([key]) => key === code);
     if (index >= 0) {
       const config = configuredConversions[code] ?? defaultConversionChoice(code);
-      if (config) return applyConfiguredConversion(code, config);
+      if (config) return convert(config, calc.model.gMode, code);
       // Temperature displays metric first while keeping saved macro opcodes stable.
       const useSecondOpcode = code === 5 ? calc.model.fMode : calc.model.gMode;
       const opcodeIndex = code === CUPS_KEY ? CUP_OPCODE_INDEX : index;
       code = CONVERSION_BASE + opcodeIndex * 2 + Number(useSecondOpcode);
     }
   }
-  if (selected !== null && !calc.model.fullscreen && code === 17 && !hArmed && calc.model.fMode !== calc.model.gMode) {
+  if (practicing && !calc.model.fullscreen && code === 17 && !shiftState.armed && calc.model.fMode !== calc.model.gMode) {
     code = defaultAssignments("Classic", code)[calc.model.fMode ? "G" : "F"];
   }
-  if (!calc.model.fullscreen && selected === null && editableKey(code) && code !== H_KEY && !hArmed) {
-    const factory = defaultAssignments(keypadMode, code);
+  if (!calc.model.fullscreen && !practicing && editableKey(code) && code !== H_KEY && !shiftState.armed) {
+    const factory = defaultAssignments(keypad, code);
     if (factory.Macro != null && (calc.model.fMode || calc.model.gMode)) {
       code = (calc.model.fMode ? 300 : 330) + factory.Macro;
     } else if (calc.model.fMode !== calc.model.gMode) {
-      code = factory[calc.model.fMode ? "G" : "F"] ?? (keypadMode === "Financial" || keypadMode.startsWith("custom-") ? 115 : code);
+      code = factory[calc.model.fMode ? "G" : "F"] ?? (keypad === "Financial" || keypad.startsWith("custom-") ? 115 : code);
     }
   }
-  if (hArmed) {
-    code = defaultAssignments(keypadMode, code)[hWithG ? "GH" : "H"] ?? (hWithG || keypadMode !== "Advanced" ? 115 : code);
-    hArmed = hWithG = false;
+  if (shiftState.armed) {
+    code = defaultAssignments(keypad, code)[shiftState.withG ? "GH" : "H"] ?? (shiftState.withG || keypad !== "Advanced" ? 115 : code);
+    shiftState.armed = shiftState.withG = false;
   }
   calc.press(Math.floor(code / 5), code % 5);
-  render();
 }
 
 function undoOne() {
+  if (isUsingLiveCalculator()) return sendMirrorKey(-1);
+  scheduleCompanionConfiguration();
   if (stopwatchStarted !== null) return;
   stopwatchElapsed = null;
   cancelCurrencyOperation();
@@ -3657,6 +4018,8 @@ function undoOne() {
 }
 
 function redoOne() {
+  if (isUsingLiveCalculator()) return sendMirrorKey(-2);
+  scheduleCompanionConfiguration();
   if (stopwatchStarted !== null) return;
   stopwatchElapsed = null;
   cancelCurrencyOperation();
@@ -3669,11 +4032,12 @@ function redoOne() {
 let rememberedCalculatorState = null;
 
 function rememberCalculatorState() {
-  if (selected !== null || calc.exponentPreview || calc.holdCheckpoint) return;
+  if ((selected !== null && !configurationBridge) || calc.exponentPreview || calc.holdCheckpoint) return;
   const encoded = JSON.stringify(calc.model, (_, value) =>
     typeof value === "number" && !Number.isFinite(value) ? { nonFinite: String(value) } : value);
   if (encoded === rememberedCalculatorState) return;
   rememberedCalculatorState = encoded;
+  if (personalSnapshot.recMode !== calc.model.recMode) scheduleCompanionConfiguration();
   personalSnapshot = calc.model;
   saveCalculatorState();
 }
@@ -3771,29 +4135,468 @@ function censorAudience() {
     const label = row.getAttribute("aria-label");
     if (label) row.setAttribute("aria-label", label.split(" ")[0]);
   }
-  for (const value of document.querySelectorAll("#state .storage-registers dd")) {
-    if (!value.dataset.plain) value.dataset.plain = value.textContent;
-    const word = RetroRPN.calculatorWord(value.dataset.plain);
-    value.textContent = showingSomeone && word ? "" : value.dataset.plain;
-    value.classList.toggle("censored", Boolean(showingSomeone && word));
+
+}
+
+// The standalone browser has no native Watch Connectivity bridge.
+function hasAssignedConversion(assignment) {
+  return Object.entries(assignment).some(([slot, code]) => slot !== "Macro" && conversionReference(code));
+}
+
+function sendCompanionConfiguration() {
+  const conversions = {};
+  for (const [id, choice] of Object.entries(configuredConversions)) {
+    const { fetched, lastUsed, date, ...settings } = choice;
+    settings.manual = !!settings.manual;
+    if (!settings.swapped) delete settings.swapped;
+    if (settings.category === "Currency" && !settings.manual) {
+      const factory = defaultConversionChoice(Number(id));
+      if (!settings.swapped && settings.from?.short === factory?.from?.short && settings.to?.short === factory?.to?.short) continue;
+      delete settings.rate;
+    }
+    conversions[id] = settings;
   }
+  const assignments = Object.fromEntries(Object.entries(keyAssignments).filter(([, entry]) => hasAssignedConversion(entry)));
+  const fields = {
+    layout: { pages: pageConfigs, assignments, conversions },
+    usesLed, contrast: displayContrast, angleUnit: calc.angleUnit, stackXOnTop, leftHanded, shiftLabels
+  };
+  for (const [key, entry] of Object.entries(keyAssignments)) {
+    if (!hasAssignedConversion(entry)) fields[`key.${key}`] = entry;
+  }
+  if (personalSnapshot.recMode) return;
+  personalSnapshot.programs.forEach((program, index) => { fields[`macro.${index}`] = program; });
+  const wire = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, JSON.stringify(value)]));
+  const encoded = JSON.stringify(wire);
+  if (encoded !== lastSyncedConfiguration) {
+    if (!lastSyncedConfiguration) {
+      wire._initial = "true";
+      if (stopwatchUnlocked) wire._stopwatchUnlocked = "true";
+    }
+    lastSyncedConfiguration = encoded;
+    configurationBridge.postMessage(wire);
+  }
+}
+
+window.applyRetroRPNConfiguration = function (fields) {
+  const { stopwatchUnlocked: unlocked, ...setup } = fields;
+  if (unlocked === "true") unlockStopwatch();
+  if (Object.keys(setup).length) {
+    Object.assign(incomingConfiguration, setup);
+    scheduleCompanionConfiguration();
+  }
+};
+
+function preserveLiveCalculation() {
+  // Capture the last acknowledged Watch frame and the phone's visible result as
+  // a pair, before changing modes or clearing the pending input sequence.
+  const snapshot = { ...mirrorCalculator.model, fullscreen: mirrorDisplayExpanded };
+  const baseline = calculationSignature(liveMirrorFrame);
+  saveOfflineBaseline(baseline);
+  if (selected && !configurationBridge) {
+    personalSnapshot = snapshot;
+    personalKeypad = liveMirrorFrame.keypad;
+  } else {
+    calc.restore(snapshot);
+    calc.past = mirrorCalculator.past.slice();
+    calc.future = mirrorCalculator.future.slice();
+    calc.pastKeys = mirrorCalculator.pastKeys.slice();
+    calc.futureKeys = mirrorCalculator.futureKeys.slice();
+    hArmed = mirrorShift.armed;
+    hWithG = mirrorShift.withG;
+    personalSnapshot = calc.model;
+  }
+  saveCalculatorState();
+}
+
+// Use a separate model so watching a calculation never edits the phone’s own stack or tape.
+window.setRetroRPNLiveMirror = function (enabled, preserveCalculation = false) {
+  if (liveMirrorEnabled === enabled) return;
+  if (enabled) {
+    keypadBeforeMirror = personalKeypad ?? keypadMode;
+    mirrorDisplayExpanded = resumingLiveCalculator && calc.model.fullscreen;
+    resumingLiveCalculator = false;
+  } else {
+    if (preserveCalculation && liveMirrorFrame && !offlineBaseline) {
+      preserveLiveCalculation();
+      resumingLiveCalculator = true;
+    } else if (!offlineBaseline && KEYPAD_MODES.includes(keypadBeforeMirror)) {
+      if (selected) personalKeypad = keypadBeforeMirror;
+      else keypadMode = keypadBeforeMirror;
+    }
+    offlineWatchFrame = pendingCalculationCopy = null;
+    setCalculationConflict(false);
+    cancelAnimationFrame(mirrorRender);
+    mirrorRender = 0;
+    pendingMirrorFrame = liveMirrorFrame = null;
+    pendingMirrorInputs = [];
+    mirrorPredictionReady = false;
+    paintedLiveShift = "";
+    mirrorCalculator.cancelRepeat();
+    mirrorDisplayExpanded = false;
+  }
+  liveMirrorEnabled = enabled;
+  lastLiveFrameAt = lastLiveProbeAt = Date.now();
+  publishLiveSyncStatus("waiting");
+  if (!selected) showsSettings = showsPortrait = showsOutpost = false;
+  render();
+};
+
+// Encoder key order can change even when the Watch calculation is identical.
+function liveCalculationSignature(model) {
+  const { programs, fullscreen, ...calculation } = model;
+  return JSON.stringify(calculation, (_, value) => {
+    if (typeof value === "number" && !Number.isFinite(value)) return String(value);
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+    }
+    return value;
+  });
+}
+
+function activeRecording(model) {
+  if (!model?.recMode) return [false, 0, []];
+  const slot = model.progNum || 0;
+  return [true, slot, model.programs?.[slot] ?? []];
+}
+
+function calculationSignature(frame) {
+  return JSON.stringify([frame.keypad, Boolean(frame.hArmed), Boolean(frame.hWithG),
+    activeRecording(frame.model),
+    liveCalculationSignature({ ...frame.model, recMode: false, progNum: 0,
+      fixedDecimals: frame.model.fixedDecimals ?? null, numberedMemoryAction: frame.model.numberedMemoryAction ?? null })]);
+}
+
+function phoneCalculation() {
+  return { model: selected && !configurationBridge ? personalSnapshot : calc.model,
+    keypad: selected && !configurationBridge ? personalKeypad : keypadMode, hArmed, hWithG };
+}
+
+function migrateOfflineBaseline(signature) {
+  if (!signature) return signature;
+  try {
+    const parts = JSON.parse(signature);
+    // The legacy baseline always normalized recording to off.
+    if (Array.isArray(parts) && parts.length === 4) {
+      parts.splice(3, 0, [false, 0, []]);
+      return JSON.stringify(parts);
+    }
+  } catch {}
+  return signature;
+}
+
+function saveOfflineBaseline(signature) {
+  offlineBaseline = signature;
+  try {
+    if (signature === null) localStorage.removeItem(offlineBaselineKey);
+    else localStorage.setItem(offlineBaselineKey, signature);
+  } catch {}
+}
+
+let publishedCalculationConflict = "";
+
+function calculationDifferences(phone, watch) {
+  const differences = [];
+  const add = (label, left, right) => {
+    if (Object.is(left, right)) return;
+    differences.push({ label, phone: String(left), watch: String(right) });
+  };
+  const p = phone.model, w = watch.model;
+  const recordingLabel = model => model.recMode ? "On, slot " + ((model.progNum || 0) + 1) : "Off";
+  add("Recording", recordingLabel(p), recordingLabel(w));
+  add("Display", p.display, w.display);
+  const describeKeypad = mode => mode?.startsWith("custom-")
+    ? "Custom keypad " + (KEYPAD_MODES.indexOf(mode) + 1) : mode ?? "Unknown";
+  add("Keypad", describeKeypad(phone.keypad), describeKeypad(watch.keypad));
+  for (const [key, label] of [["x", "X"], ["y", "Y"], ["z", "Z"], ["t", "T"], ["stored", "ST"], ["lastX", "Last X"]]) {
+    if (key === "x" && String(p.x) === p.display && String(w.x) === w.display) continue;
+    add(label, p[key], w[key]);
+  }
+  p.numberedRegisters.forEach((value, i) => add("Storage " + i, value, w.numberedRegisters[i]));
+  p.tvmRegisters.forEach((value, i) => add("TVM " + TVM_REGISTER_LABELS[i], value, w.tvmRegisters[i]));
+  const watchStats = registerEntries("stats", w);
+  registerEntries("stats", p).forEach(({ label, value }, i) => add(label, value, watchStats[i].value));
+  add("TVM payment timing", p.tvmBegins ? "Beginning" : "End", w.tvmBegins ? "Beginning" : "End");
+  add("Decimal format", p.fixedDecimals ?? "Auto", w.fixedDecimals ?? "Auto");
+  const shifts = ({ model, hArmed, hWithG }) =>
+    [model.gMode && "F", (model.fMode || hWithG) && "G", hArmed && "H"].filter(Boolean).join(" + ") || "None";
+  add("Shift keys", shifts(phone), shifts(watch));
+  return differences;
+}
+
+function setCalculationConflict(conflict) {
+  calculationConflict = conflict;
+  publishCalculationConflict();
+}
+
+function publishCalculationConflict() {
+  const differences = calculationConflict && offlineWatchFrame
+    ? calculationDifferences(phoneCalculation(), offlineWatchFrame) : [];
+  const fields = {
+    _calculationConflict: String(calculationConflict),
+    _calculationDifferences: JSON.stringify(differences)
+  };
+  const signature = JSON.stringify(fields);
+  if (signature === publishedCalculationConflict) return;
+  publishedCalculationConflict = signature;
+  configurationBridge?.postMessage(fields);
+}
+
+function encodedCalculatorFrame(frame) {
+  return JSON.stringify(frame, (_, value) => {
+    if (typeof value !== "number" || Number.isFinite(value)) return value;
+    return value === Infinity ? "+Infinity" : String(value);
+  });
+}
+
+function copyPhoneCalculation() {
+  if (pendingCalculationCopy || !offlineWatchFrame || !configurationBridge) return false;
+  const phone = phoneCalculation();
+  pendingCalculationCopy = calculationSignature(phone);
+  configurationBridge.postMessage({
+    _copyCalculation: encodedCalculatorFrame(phone),
+    _expectedCalculation: encodedCalculatorFrame(offlineWatchFrame)
+  });
+  return true;
+}
+
+window.resolveRetroRPNCalculationConflict = function (keepPhone) {
+  if (!calculationConflict || !offlineWatchFrame || !liveMirrorEnabled) return;
+  if (keepPhone) {
+    // The selected calculation is already on the phone. Keep it visible and
+    // dismiss the choice while the Watch checks and applies the copy.
+    if (!copyPhoneCalculation()) return;
+    setCalculationConflict(false);
+    publishLiveSyncStatus("pending");
+  } else {
+    const frame = offlineWatchFrame;
+    saveOfflineBaseline(null);
+    offlineWatchFrame = pendingCalculationCopy = null;
+    setCalculationConflict(false);
+    window.applyRetroRPNLiveCalculator(encodedCalculatorFrame(frame), 0, true);
+    configurationBridge?.postMessage({ _restartLiveSession: "true" });
+  }
+};
+
+window.finishRetroRPNCalculationCopy = function (accepted) {
+  if (!pendingCalculationCopy) return;
+  const sent = pendingCalculationCopy;
+  pendingCalculationCopy = null;
+  if (!liveMirrorEnabled || !offlineBaseline) return;
+  if (!accepted) {
+    setCalculationConflict(true);
+    configurationBridge?.postMessage({ _refreshLiveCalculation: "true" });
+    return;
+  }
+  saveOfflineBaseline(sent);
+  setCalculationConflict(false);
+  publishLiveSyncStatus("pending");
+  // A new frame confirms the copy. Keep any iPhone edits made during the request.
+  if (offlineWatchFrame && calculationSignature(offlineWatchFrame) === sent) {
+    window.applyRetroRPNLiveCalculator(encodedCalculatorFrame(offlineWatchFrame), 0);
+  } else {
+    offlineWatchFrame = null;
+  }
+  configurationBridge?.postMessage({ _refreshLiveCalculation: "true" });
+};
+
+function confirmLiveReadout(frame) {
+  liveSyncDetail = "";
+  if (pendingMirrorInputs.length) return "pending";
+  if (frame.watchPresentation === "stopwatch" || frame.watchPresentation === "view" ||
+      showsSettings || showsPortrait || showsOutpost || (mirrorDisplayExpanded && expandedPane !== "main")) {
+    return "otherView";
+  }
+  const phone = visibleCalculator().readout(0)
+    .map(cell => cell.glyph + (cell.dot ? "." : "")).join("").trim().toUpperCase();
+  const readoutDiffers = frame.watchReadout != null && phone !== frame.watchReadout.trim().toUpperCase();
+  if (frame.watchPresentation === "practice" || readoutDiffers) {
+    if (frame.watchPresentation !== "practice" && readoutDiffers) {
+      const shown = {
+        model: visibleCalculator().model, keypad: keypadMode,
+        hArmed: isUsingLiveCalculator() ? mirrorShift.armed : hArmed,
+        hWithG: isUsingLiveCalculator() ? mirrorShift.withG : hWithG
+      };
+      if (calculationSignature(shown) === calculationSignature(frame)) {
+        liveSyncDetail = "Displays differ because of a local rate or formatting";
+      }
+    }
+    return "different";
+  }
+  return "confirmed";
+}
+
+window.applyRetroRPNLiveCalculator = function (json, acknowledgedInput = -1, immediate = false) {
+  if (!liveMirrorEnabled) return;
+  const frame = JSON.parse(json, (key, value) => key !== "display" &&
+    (value === "+Infinity" || value === "-Infinity" || value === "NaN") ? Number(value) : value);
+  pendingMirrorFrame = { frame, acknowledgedInput };
+  // Conflict reconciliation also runs while the Calculator tab is hidden
+  // and WebKit can suspend animation callbacks.
+  if (immediate || offlineBaseline || frame.wakeSyncToken) {
+    cancelAnimationFrame(mirrorRender);
+    applyPendingMirrorFrame();
+  } else if (!mirrorRender) {
+    mirrorRender = requestAnimationFrame(applyPendingMirrorFrame);
+  }
+};
+
+function applyPendingMirrorFrame() {
+  mirrorRender = 0;
+  if (!liveMirrorEnabled || !pendingMirrorFrame) return;
+  const previous = liveMirrorFrame;
+  const { frame, acknowledgedInput } = pendingMirrorFrame;
+  pendingMirrorFrame = null;
+  lastLiveFrameAt = Date.now();
+  if (offlineBaseline) {
+    publishLiveSyncStatus("pending");
+    offlineWatchFrame = frame;
+    if (pendingCalculationCopy) return;
+    const phone = calculationSignature(phoneCalculation());
+    const watch = calculationSignature(frame);
+    if (phone !== watch && phone !== offlineBaseline) {
+      if (watch === offlineBaseline && !calculationConflict) copyPhoneCalculation();
+      else setCalculationConflict(true);
+      return;
+    }
+    saveOfflineBaseline(null);
+    offlineWatchFrame = null;
+    setCalculationConflict(false);
+    mirrorDisplayExpanded = calc.model.fullscreen;
+  }
+  const watchChanged = selected && previous && previous.watchRevision !== frame.watchRevision &&
+    (previous.keypad !== frame.keypad || previous.hArmed !== frame.hArmed || previous.hWithG !== frame.hWithG ||
+     liveCalculationSignature(previous.model) !== liveCalculationSignature(frame.model));
+  const confirmedSwipe = pendingMirrorInputs.find(input => input.code === -3 && input.sequence <= acknowledgedInput);
+  const rejected = pendingMirrorInputs.some(input => input.sequence === frame.rejectedInput);
+  const acknowledged = pendingMirrorInputs.filter(input => input.sequence <= acknowledgedInput);
+  const expected = acknowledged.at(-1);
+  const storageMismatch = expected?.expectedStored !== undefined &&
+    previous?.watchRevision === frame.watchRevision && acknowledged.some(input => input.changedStorage) &&
+    !Object.is(expected.expectedStored, frame.model.stored);
+  if (rejected || storageMismatch || (confirmedSwipe && confirmedSwipe.keypad !== frame.keypad)) {
+    // Preserve the local calculation when the acknowledged result disagrees.
+    const snapshot = { ...mirrorCalculator.model, fullscreen: mirrorDisplayExpanded };
+    calc.restore(snapshot);
+    hArmed = mirrorShift.armed;
+    hWithG = mirrorShift.withG;
+    saveOfflineBaseline(calculationSignature(previous));
+    offlineWatchFrame = frame;
+    pendingMirrorInputs = [];
+    setCalculationConflict(true);
+    publishLiveSyncStatus("pending");
+    render();
+    return;
+  }
+  liveMirrorFrame = frame;
+  mirrorPredictionReady = acknowledgedInput >= 0;
+  pendingMirrorInputs = pendingMirrorInputs.filter(input => input.sequence > acknowledgedInput);
+  const desiredKeypad = pendingMirrorInputs.findLast(input => input.code === -3)?.keypad ?? frame.keypad;
+  const changedKeypad = isUsingLiveCalculator() && KEYPAD_MODES.includes(desiredKeypad) && keypadMode !== desiredKeypad;
+  if (changedKeypad) keypadMode = desiredKeypad;
+  if (confirmedSwipe && pendingMirrorInputs.length) transmitMirrorInputs();
+  replayMirrorInputs();
+  if (watchChanged) endPractice();
+  if (isUsingLiveCalculator() && liveMirrorFrame.model.recMode &&
+      (!previous?.model.recMode || previous.model.progNum !== liveMirrorFrame.model.progNum)) {
+    statePane = "macros";
+  }
+  scheduleLiveCheckpoint();
+  if (changedKeypad) render();
+  else {
+    paintLiveCalculation();
+  }
+  if (frame.wakeSyncToken && pendingMirrorInputs.length === 0) {
+    configurationBridge?.postMessage({ _watchWakeReady: frame.wakeSyncToken });
+  }
+  publishLiveSyncStatus(confirmLiveReadout(frame));
+}
+
+function scheduleCompanionConfiguration() {
+  if (!configurationBridge || configurationScheduled) return;
+  configurationScheduled = true;
+  setTimeout(() => {
+    configurationScheduled = false;
+    if (Object.keys(incomingConfiguration).length) {
+      if (selected !== null || calc.model.recMode || calc.repeatJob || calc.playFrames.length ||
+          calc.holdCheckpoint || document.querySelector(".conversion-editor[open]")) {
+        scheduleCompanionConfiguration();
+        return;
+      }
+      const fields = Object.fromEntries(Object.entries(incomingConfiguration).map(([key, value]) => [key, JSON.parse(value)]));
+      incomingConfiguration = {};
+      if (fields.layout?.pages?.length) {
+        cancelCurrencyOperation();
+        pageConfigs = fields.layout.pages;
+        keyAssignments = {
+          ...Object.fromEntries(Object.entries(keyAssignments).filter(([key, entry]) =>
+            !hasAssignedConversion(entry) && pageConfigs.some(page => key.startsWith(page.mode + ".")))),
+          ...fields.layout.assignments
+        };
+        const previous = configuredConversions;
+        configuredConversions = fields.layout.conversions;
+        for (const [id, cached] of Object.entries(previous)) {
+          const incoming = configuredConversions[id] ?? defaultConversionChoice(Number(id));
+          if (cached.category === "Currency" && !cached.manual && incoming?.category === "Currency" &&
+              !incoming.manual && incoming.from?.short === cached.from?.short && incoming.to?.short === cached.to?.short) {
+            configuredConversions[id] = { ...incoming, rate: cached.rate, date: cached.date, fetched: cached.fetched, lastUsed: cached.lastUsed };
+          }
+        }
+      }
+      const keyEdits = Object.entries(fields).filter(([key]) => key.startsWith("key."));
+      for (const [field, entry] of keyEdits) {
+        const key = field.slice(4);
+        if (keyAssignments[key] && hasAssignedConversion(keyAssignments[key])) continue;
+        if (!pageConfigs.some(page => key.startsWith(page.mode + "."))) continue;
+        if (entry == null) delete keyAssignments[key];
+        else keyAssignments[key] = entry;
+      }
+      if (fields.layout || keyEdits.length) {
+        saveKeyAssignments();
+        installKeypadPages(pageConfigs.some(page => page.mode === keypadMode) ? keypadMode : pageConfigs[0].mode);
+      }
+      if (fields.usesLed !== undefined) usesLed = fields.usesLed;
+      if (fields.leftHanded !== undefined) leftHanded = fields.leftHanded;
+      if (fields.shiftLabels !== undefined) shiftLabels = fields.shiftLabels;
+      if (fields.stackXOnTop !== undefined) stackXOnTop = fields.stackXOnTop;
+      for (const key of ["usesLed", "leftHanded", "shiftLabels", "stackXOnTop"]) {
+        if (key in fields) savePreference(key, fields[key]);
+      }
+      if (CONTRAST_LEVELS.includes(fields.contrast)) {
+        displayContrast = fields.contrast;
+        localStorage.setItem("retrorpn.contrast", displayContrast);
+      }
+      if (fields.angleUnit in ANGLE_UNITS) {
+        calc.angleUnit = fields.angleUnit;
+        localStorage.setItem("retrorpn.angleUnit", calc.angleUnit);
+      }
+      if (Object.keys(fields).some(key => key.startsWith("macro."))) {
+        const programs = personalSnapshot.programs.map((program, index) => fields[`macro.${index}`] ?? program);
+        calc.applySyncedPrograms(programs);
+      }
+      applyRollArrows();
+      render();
+    }
+    sendCompanionConfiguration();
+  }, 350);
 }
 
 function render() {
   rememberCalculatorState();
+  if (calculationConflict) publishCalculationConflict();
   if (resumeCalculator) {
     resumeCalculator.hidden = selected === null;
     resumeCalculator.parentElement.hidden = selected === null;
   }
   if (resumeCompact) resumeCompact.hidden = selected === null;
-  if (calc.model.fullscreen) {
+  if (!isUsingLiveCalculator() && calc.model.fullscreen) {
     hArmed = false;
     hWithG = false;
   }
   const syncPageClass = (element, mode) => {
     element.classList.toggle("left-handed", leftHanded);
     element.classList.toggle("has-letter-macros", hasLetterMacros(mode));
-    element.classList.toggle("recording-macro", calc.model.recMode);
+    element.classList.toggle("recording-macro", visibleCalculator().model.recMode);
   };
   for (const copy of wrapCopies) syncPageClass(copy, copy.dataset.mode);
   for (const page of keypadPages) {
@@ -3823,8 +4626,28 @@ const KEYBOARD = {
 };
 
 document.addEventListener("keydown", (event) => {
-  if (showsOutpost) return;
-  if (document.querySelector(".conversion-editor[open]")) return;
+  if (showsOutpost || document.querySelector(".conversion-editor[open]")) return;
+  if (isUsingLiveCalculator()) {
+    if (mirrorDisplayExpanded && event.key === "Escape") {
+      if (document.querySelector(".conversion-editor[open]")) return;
+      event.preventDefault();
+      if (showsSettings) showSettings(false);
+      else closeExpandedDisplay();
+    } else if (event.target === lcd && (event.key === "Enter" || event.key === " ") && liveMirrorFrame) {
+      event.preventDefault();
+      mirrorDisplayExpanded = !mirrorDisplayExpanded;
+      render();
+    } else if (mirrorDisplayExpanded) {
+      return;
+    } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
+      event.preventDefault();
+      sendMirrorKey(event.shiftKey ? -2 : -1);
+    } else if (!event.metaKey && !event.ctrlKey && !event.altKey && Object.hasOwn(KEYBOARD, event.key)) {
+      event.preventDefault();
+      userPress(KEYBOARD[event.key]);
+    }
+    return;
+  }
   if (showsSettings) {
     if (event.key === "Escape") showSettings(false);
     return;
@@ -3899,7 +4722,7 @@ function scrollStorage(readout, direction) {
   readout.scrollTo({ top: (Math.round(readout.scrollTop / pitch) + direction) * pitch, behavior });
 }
 
-function storageScroller(readout) {
+function storageScroller(readout, onClick) {
   const panel = document.createElement("div");
   panel.className = "lcd-storage-panel";
   const rail = document.createElement("div");
@@ -3950,7 +4773,7 @@ function storageScroller(readout) {
   readout.addEventListener("pointercancel", endGesture);
   readout.addEventListener("lostpointercapture", endGesture);
   readout.addEventListener("click", () => {
-    if (!dragged) closeExpandedDisplay();
+    if (!dragged) onClick?.();
   });
   readout.addEventListener("scroll", update, { passive: true });
   panel.append(readout, rail);
@@ -3991,6 +4814,7 @@ new ResizeObserver(() => {
 applyRollArrows();
 render();
 document.documentElement.dataset.calculatorReady = "true";
+scheduleCompanionConfiguration();
 renderProblems();
 syncProblems();
 requestAnimationFrame(() => preloadFaces());

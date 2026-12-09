@@ -261,5 +261,10 @@
   {"code": 253, "x": 0, "y": 0, "result": 9, "display": "9"},
   {"code": 267, "x": 0, "y": 0, "result": 0, "display": "0."},
   {"code": 78, "x": 42, "y": 0, "after": [13, 214, 79, 13], "result": 42},
-  {"code": 79, "x": 42, "y": 0, "after": [13], "result": 0}
+  {"code": 79, "x": 42, "y": 0, "after": [13], "result": 0},
+  {"code": 168, "x": 3, "y": -10, "z": 7, "result": -1, "resultY": 7},
+  {"code": 169, "x": 3, "y": 7, "z": 9, "stored": 12, "result": 3, "resultY": 7, "resultZ": 9, "resultStored": 15},
+  {"code": 170, "x": 3, "y": 7, "z": 9, "stored": 12, "result": 3, "resultY": 7, "resultZ": 9, "resultStored": 9},
+  {"code": 171, "x": 3, "y": 7, "z": 9, "stored": 12, "result": 3, "resultY": 7, "resultZ": 9, "resultStored": 36},
+  {"code": 172, "x": 3, "y": 7, "z": 9, "stored": 12, "result": 3, "resultY": 7, "resultZ": 9, "resultStored": 4}
 ]

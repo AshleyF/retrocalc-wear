@@ -349,8 +349,11 @@ struct KeypadView: View, Equatable {
     var conversions: [Int: ConversionChoice]
     var assignments: [String: KeyAssignments]
     var displayContrast: DisplayContrast = .medium
+    var readLiveModel: () -> RPNCalculator.Model
     var onEditAssignment: (KeypadMode, Int) -> Void
     var onApplyConversion: (Int, Bool) -> Bool
+    var onLiveConversion: (Int, Bool) -> Bool
+    var onLiveKey: (Int) -> Void
     var onEnterDown: () -> Void
     var onBeginHoldPreview: () -> Void
     var onFinishHoldPreview: (Bool) -> Void
@@ -498,6 +501,23 @@ struct KeypadView: View, Equatable {
             motion.position = nil
             self.restingPosition = nil
             settling = false
+        }
+        .onReceive(ConfigurationSync.shared.liveKeys) { input in
+            let code = input.code
+            guard (0...18).contains(code) || code == Keypad.h.code else { return }
+            let model = readLiveModel()
+            var keypad = keypadWithCurrentShifts()
+            keypad.onKey = onLiveKey
+            keypad.onApplyConversion = onLiveConversion
+            ConfigurationSync.shared.liveRandomDraws = input.randomValues
+            if input.held {
+                if !model.awaitingFixDigit, !keypad.awaitingNumberedRegister,
+                   let command = keypad.holdCommand(for: code) { keypad.performHold(command) }
+            } else {
+                if code == 14 { onEnterDown() }
+                keypad.sendKey(code)
+            }
+            ConfigurationSync.shared.liveRandomDraws = []
         }
         .onDisappear { resetPress() }
     }
@@ -908,6 +928,11 @@ struct KeypadView: View, Equatable {
                 let code = rows[cell.row][cell.column].code
                 guard pageConfig(mode).includes(code) else { return }
                 press.code = code
+                if ConfigurationSync.shared.wakeSyncToken != nil {
+                    press.speculative = .waiting
+                    onEnterDown()
+                    return
+                }
                 // Decide the hold from the keypad as the finger landed. The tap
                 // itself clears shifts, and that must not change what the hold does.
                 let editable = !awaitingFixDigit && !awaitingNumberedRegister && (!canEdit(code) || (!fShift && !gShift && !hArmed))
@@ -957,7 +982,9 @@ struct KeypadView: View, Equatable {
                     } else if let code = press.code {
                         if case .waiting = press.speculative {
                             press.speculative = nil
-                            sendKey(code)
+                            ConfigurationSync.shared.performWatchInput {
+                                keypadWithCurrentShifts().sendKey(code)
+                            }
                         } else {
                             keepSpeculation()
                         }
@@ -1001,6 +1028,18 @@ struct KeypadView: View, Equatable {
         onFinishHoldPreview(true)
         hArmed = armed
         hWithG = withG
+    }
+
+    private func keypadWithCurrentShifts() -> Self {
+        let model = readLiveModel()
+        var keypad = self
+        keypad.fShift = model.fMode
+        keypad.gShift = model.gMode
+        keypad.awaitingFixDigit = model.awaitingFixDigit
+        keypad.awaitingRegisterSelection = model.awaitingRegisterSelection
+        keypad.selectingTVMRegister = model.selectingTVMRegister
+        keypad.recording = model.recMode
+        return keypad
     }
 
     private func sendKey(_ code: Int) {
@@ -1414,8 +1453,15 @@ private struct CalcKey: View, Equatable {
             let stops = bevelStops(width: width, height: height)
             let fontSize = height * titleScale * (holdLegend.isEmpty ? 1 : 0.82)
             let flatCenter = (height * (stops.lip + stops.skirt) - 0.75) / 2
-            let titleWidth = holdLegend.isEmpty ? width - 2 : width * 0.70
-            let titleCenter = holdLegend.isEmpty ? (width - 2) / 2 : width * 0.58
+            let holdLength = height * 0.48
+            let holdFontSize = width * 0.15
+            // After rotation, the bottom of the label is closest to the screen curve.
+            let holdBottom = min(height, flatCenter + holdLength / 2)
+            let leadingCut = clearance?.cuts(atLocalY: holdBottom).leading ?? 0
+            let holdCenter = max(width * 0.12, leadingCut + holdFontSize / 2 + 1)
+            let titleInset = holdLegend.isEmpty ? 0 : holdCenter - width * 0.12
+            let titleWidth = holdLegend.isEmpty ? width - 2 : width * 0.70 - titleInset
+            let titleCenter = holdLegend.isEmpty ? (width - 2) / 2 : width * 0.58 + titleInset / 2
             legend
                 .padding(.leading, (spec.legendAnchor == .leading ? edge : 0) + room.leading)
                 .padding(.trailing, (spec.legendAnchor == .trailing ? edge : 0) + room.trailing)
@@ -1432,13 +1478,13 @@ private struct CalcKey: View, Equatable {
                 }
                 .overlay {
                     if !holdLegend.isEmpty {
-                        legendText(holdLegend, size: width * 0.15, weight: .semibold)
+                        legendText(holdLegend, size: holdFontSize, weight: .semibold)
                             .foregroundStyle(Theme.exponentLabel)
                             .lineLimit(1)
                             .minimumScaleFactor(0.45)
-                            .frame(width: height * 0.48)
+                            .frame(width: holdLength)
                             .rotationEffect(.degrees(-90))
-                            .position(x: width * 0.12, y: flatCenter)
+                            .position(x: holdCenter, y: flatCenter)
                             .accessibilityHidden(true)
                     }
                 }
@@ -1502,21 +1548,47 @@ private struct KeyCap: View, Equatable {
         let cap = RoundedRectangle(cornerRadius: min(size.width, size.height) * 0.18, style: .continuous).path(in: rect)
         let clearancePath = clearance?.path(in: rect)
         let shape = clearancePath.map { cap.intersection($0) } ?? cap
-        let transition = cornerRimTransition(clearancePath, width: size.width, height: size.height)
-            ?? (skirtStart - 0.75 / size.height)
-        let fade = 3.5 / size.height
+        let straightTransition = skirtStart - 0.75 / size.height
         return shape.fill(bevel).overlay {
-            shape.stroke(
-                LinearGradient(stops: [
-                    .init(color: .black.opacity(0.78), location: 0),
-                    .init(color: .black.opacity(0.58), location: max(0, transition - fade)),
-                    .init(color: .white.opacity(0.17), location: min(1, transition + fade)),
-                    .init(color: .white.opacity(0.25), location: 1)
-                ], startPoint: .top, endPoint: .bottom),
-                lineWidth: 1.6
-            )
-            .clipShape(shape)
+            if let curvedTransition = cornerRimTransition(clearancePath, width: size.width, height: size.height) {
+                let innerOnLeft = anchor == .leading
+                let innerWidth = min(4, size.width / 4)
+                // Only the outer contour catches the raised highlight. The straight side
+                // facing the rest of the keypad follows the ordinary bevel.
+                ZStack {
+                    rim(shape, transition: curvedTransition)
+                        .mask(alignment: innerOnLeft ? .trailing : .leading) {
+                            Rectangle().frame(width: size.width - innerWidth)
+                        }
+                    rim(shape, transition: straightTransition)
+                        .mask(alignment: innerOnLeft ? .leading : .trailing) {
+                            Rectangle().frame(width: innerWidth)
+                        }
+                }
+                .clipShape(shape)
+            } else {
+                rim(shape, transition: straightTransition)
+                    .clipShape(shape)
+            }
         }
+    }
+
+    private func rim(_ shape: Path, transition: CGFloat) -> some View {
+        let fade = 3.5 / size.height
+        let reflection: (light: Color, highlight: Color) = switch role {
+        case .f: (Theme.fKeyRimLight, Theme.fKeyRimHighlight)
+        case .g: (Theme.gKeyRimLight, Theme.gKeyRimHighlight)
+        default: (Theme.keyRimLight, Theme.keyRimHighlight)
+        }
+        return shape.stroke(
+            LinearGradient(stops: [
+                .init(color: Theme.keyRimDeepShadow, location: 0),
+                .init(color: Theme.keyRimShadow, location: max(0, transition - fade)),
+                .init(color: reflection.light, location: min(1, transition + fade)),
+                .init(color: reflection.highlight, location: 1)
+            ], startPoint: .top, endPoint: .bottom),
+            lineWidth: 1.6
+        )
     }
 
     private func cornerRimTransition(_ clearance: Path?, width: CGFloat, height: CGFloat) -> CGFloat? {

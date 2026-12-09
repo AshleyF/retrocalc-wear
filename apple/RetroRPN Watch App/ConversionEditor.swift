@@ -307,7 +307,8 @@ struct ConversionEditor: View {
     private var title: String {
         if let draft { return choiceTitle(draft) }
         if category != nil {
-            let heading = source.map { "\($0.short) → …" } ?? "From"
+            let heading = single ? (source.map { "\($0.short) → …" } ?? "From")
+                : (source.map { "\($0.short) ↔ …" } ?? "Left Unit")
             return currencyPath.last.map { "\(heading) · \($0)" } ?? heading
         }
         return single ? "Conversion" : "Conversion Pair"
@@ -320,7 +321,8 @@ struct ConversionEditor: View {
             currencyPath = []
             return
         }
-        edit(.init(category: category.name, from: source, to: unit), saves: true)
+        // Pair labels name the destination of each shift. The first pick goes on G.
+        edit(.init(category: category.name, from: source, to: unit, swapped: single ? nil : true), saves: true)
     }
 
     private func back() {

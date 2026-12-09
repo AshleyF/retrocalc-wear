@@ -508,6 +508,12 @@ class RPNCalculator {
     this.onUpdate = null;
   }
 
+  applySyncedPrograms(programs) {
+    for (const model of [this.state, this.model, ...this.past, ...this.future]) {
+      model.programs = programs.map(program => [...program]);
+    }
+  }
+
   restore(snapshot) {
     this.holdCheckpoint = null;
     this.exponentPreview = null;
@@ -705,7 +711,7 @@ class RPNCalculator {
     } else if (code >= 360 && code <= 385) {
       this.clearAdvancedShifts();
       this.repeatProgram(code - 360);
-    } else if (code >= 143 && code <= 167) {
+    } else if (code >= 143 && code <= 172) {
       this.finishEntry();
       this.clearAdvancedShifts();
       this.additionalFunction(code);
@@ -1631,6 +1637,11 @@ class RPNCalculator {
           this.binOp(y);
         }
         break;
+      case 168: this.binOp(y % x); break;
+      case 169: state.stored += x; break;
+      case 170: state.stored -= x; break;
+      case 171: state.stored *= x; break;
+      case 172: if (x !== 0) state.stored /= x; break;
     }
   }
 

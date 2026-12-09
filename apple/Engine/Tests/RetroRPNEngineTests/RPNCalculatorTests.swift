@@ -20,6 +20,21 @@ final class RPNCalculatorTests: XCTestCase {
         }
     }
 
+    func testSyncedProgramsPreserveCalculationAndUndoHistory() {
+        let calc = makeCalc()
+        type(calc, "12")
+        var programs = calc.model.programs
+        programs[0] = [13]
+        calc.applySyncedPrograms(programs)
+        XCTAssertEqual(calc.model.x, 12)
+        XCTAssertTrue(calc.undo())
+        XCTAssertEqual(calc.model.x, 1)
+        XCTAssertEqual(calc.model.programs[0], [13])
+        XCTAssertTrue(calc.redo())
+        XCTAssertEqual(calc.model.x, 12)
+        XCTAssertEqual(calc.model.programs[0], [13])
+    }
+
     func testTVMStoresSolvesAndRecallsWithoutChangingUserStorage() {
         let calc = makeCalc()
         func press(_ code: Int) { calc.press(row: code / 5, column: code % 5) }
@@ -1163,6 +1178,128 @@ final class RPNCalculatorTests: XCTestCase {
         XCTAssertEqual(other.model.stored, 6)
         XCTAssertEqual(other.model.display, "6")
         XCTAssertFalse(other.undo())
+    }
+
+    func testSyncedCalculationBringsOnlyTheActiveRecording() {
+        let calc = makeCalc()
+        type(calc, "12")
+        var programs = calc.model.programs
+        programs[0] = [15]
+        programs[2] = [16]
+        calc.applySyncedPrograms(programs)
+        var recording = calc.model
+        recording.x = 9
+        recording.display = "9"
+        recording.recMode = true
+        recording.progNum = 2
+        recording.programs[2] = [11, 12]
+        recording.programs[0] = [99]
+        calc.applySyncedCalculation(recording)
+        XCTAssertTrue(calc.model.recMode)
+        XCTAssertEqual(calc.model.progNum, 2)
+        XCTAssertEqual(calc.model.programs[2], [11, 12])
+        XCTAssertEqual(calc.model.programs[0], [15])
+        XCTAssertEqual(calc.model.x, 9)
+        XCTAssertTrue(calc.undo())
+        XCTAssertFalse(calc.model.recMode)
+        XCTAssertEqual(calc.model.programs[2], [16])
+        XCTAssertEqual(calc.model.x, 12)
+
+        calc.applySyncedCalculation(recording)
+        var stopped = RPNCalculator.Model()
+        stopped.x = 4
+        stopped.display = "4"
+        stopped.programs[2] = [1, 2, 3]
+        calc.applySyncedCalculation(stopped)
+        XCTAssertFalse(calc.model.recMode)
+        XCTAssertEqual(calc.model.programs[2], [16])
+        XCTAssertEqual(calc.model.programs[0], [15])
+        XCTAssertEqual(calc.model.x, 4)
+        XCTAssertTrue(calc.undo())
+        XCTAssertTrue(calc.model.recMode)
+        XCTAssertEqual(calc.model.programs[2], [11, 12])
+        XCTAssertTrue(calc.redo())
+        XCTAssertEqual(calc.model.programs[2], [16])
+    }
+
+    func testSyncedCalculationDiscardsLocalDraftWhenSwitchingRecordingSlots() {
+        let calc = makeCalc()
+        var programs = calc.model.programs
+        programs[0] = [15]
+        programs[2] = [16]
+        calc.applySyncedPrograms(programs)
+        press(calc, 330)
+        type(calc, "7")
+        XCTAssertTrue(calc.model.recMode)
+        XCTAssertNotEqual(calc.model.programs[0], [15])
+        var incoming = calc.model
+        incoming.progNum = 2
+        incoming.programs[2] = [11, 12]
+        calc.applySyncedCalculation(incoming)
+        XCTAssertEqual(calc.model.programs[0], [15])
+        XCTAssertEqual(calc.model.programs[2], [11, 12])
+
+        incoming.recMode = false
+        calc.applySyncedCalculation(incoming)
+        XCTAssertEqual(calc.model.programs[0], [15])
+        XCTAssertEqual(calc.model.programs[2], [16])
+    }
+
+    func testPhoneRandomDrawIsTheDrawTheWatchExecutes() {
+        let calc = makeCalc()
+        calc.randomSource = { 0.5 }
+        calc.supplyRandom([0.25]) {
+            type(calc, "f-")
+        }
+        XCTAssertEqual(calc.model.x, 0.25)
+        type(calc, "f-")
+        XCTAssertEqual(calc.model.x, 0.5)
+    }
+
+    func testApplyingSyncedCalculationPreservesPrecisionLocalViewAndMacros() {
+        let calc = makeCalc()
+        type(calc, "g÷2g÷3")
+        calc.pressDisplay()
+        let initialX = calc.model.x
+        var remote = RPNCalculator.Model()
+        remote.x = 1.0 / 3.0
+        remote.display = "0.333333"
+        remote.stored = 12
+        calc.applySyncedCalculation(remote)
+        XCTAssertEqual(calc.model.x, 1.0 / 3.0)
+        XCTAssertEqual(calc.model.stored, 12)
+        XCTAssertEqual(calc.model.programs[0], [12])
+        XCTAssertTrue(calc.model.fullscreen)
+        XCTAssertTrue(calc.undo())
+        XCTAssertEqual(calc.model.x, initialX)
+        XCTAssertTrue(calc.model.fullscreen)
+    }
+
+    func testRemoteKeysAndConversionsPreserveExpandedRegisters() {
+        let calc = makeCalc()
+        type(calc, "9")
+        calc.pressDisplay()
+
+        // Shift selection and a resolved function both work with registers visible.
+        calc.press(row: 0, column: 4, preservingStackView: true)
+        XCTAssertTrue(calc.model.fMode)
+        XCTAssertTrue(calc.model.fullscreen)
+        let squareRoot = RPNCalculator.advancedFunctionKeys.lowerBound + 4
+        calc.press(row: squareRoot / 5, column: squareRoot % 5, preservingStackView: true)
+        XCTAssertEqual(calc.model.x, 3)
+        XCTAssertTrue(calc.model.fullscreen)
+
+        calc.pressConversion(.init(label: "double", scale: 2, offset: 0), preservingStackView: true)
+        XCTAssertEqual(calc.model.x, 6)
+        XCTAssertTrue(calc.model.fullscreen)
+        XCTAssertTrue(calc.undo())
+        XCTAssertEqual(calc.model.x, 3)
+        XCTAssertTrue(calc.model.fullscreen)
+
+        calc.press(row: 0, column: 4)
+        XCTAssertFalse(calc.model.fullscreen)
+        XCTAssertFalse(calc.model.fMode)
+        XCTAssertEqual(calc.model.x, 3)
     }
 
     func testStackViewIsNotAnUndoStep() {

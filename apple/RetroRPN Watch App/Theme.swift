@@ -30,6 +30,16 @@ enum Theme {
     static let hKeyLip = Color(white: 108 / 255)
     static let hKeyFace = Color(white: 72 / 255)
     static let hKeySkirt = Color(white: 44 / 255)
+    // Opaque colors for the edge of the opening in the calculator case.
+    static let keyRimDeepShadow = Color(red: 10 / 255, green: 11 / 255, blue: 9 / 255)
+    static let keyRimShadow = Color(red: 16 / 255, green: 17 / 255, blue: 15 / 255)
+    static let keyRimLight = Color(red: 60 / 255, green: 63 / 255, blue: 58 / 255)
+    static let keyRimHighlight = Color(red: 78 / 255, green: 81 / 255, blue: 76 / 255)
+    // Rim colors with 12% of the adjacent function key's skirt mixed in.
+    static let fKeyRimLight = Color(red: 71 / 255, green: 65 / 255, blue: 55 / 255)
+    static let fKeyRimHighlight = Color(red: 87 / 255, green: 81 / 255, blue: 71 / 255)
+    static let gKeyRimLight = Color(red: 56 / 255, green: 65 / 255, blue: 66 / 255)
+    static let gKeyRimHighlight = Color(red: 72 / 255, green: 81 / 255, blue: 82 / 255)
     static let keyLip = Color(white: 80 / 255)
     static let keyFace = Color(white: 45 / 255)
     static let keySkirt = Color(white: 19 / 255)

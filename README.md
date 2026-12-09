@@ -30,3 +30,19 @@ The Watch app and browser use the factory assignments and categorized function c
 - A macro letter A–Z claims G and F together and can coexist with Advanced upper functions. Programs are global by letter, so their keys can move between pages. Primary keystrokes remain fixed.
 - The Conversions keypad’s existing pair editor opens from **Edit conversion pair**. Individual conversion operations and references to saved conversion pairs are available in the catalog. A reference follows edits to its pair. A macro records the resolved conversion recipe.
 - **Restore…** is the last item in the editor. It can restore the current key, the current keypad, or every keypad. Restoring every keypad returns the four factory pages and removes custom keypads. The stack, registers, macros, and settings stay. A completed choice saves immediately. Back moves up one menu, and Close leaves the editor.
+
+### Sync regression tests
+
+See the [Watch Sync architecture](apple/sync-architecture.md) for the protocol, conflict and wake behavior, and device debugging checks.
+
+Run these commands from the repository root.
+
+```sh
+swift test --package-path apple/Engine
+node --test tests/*.test.cjs
+node --test tests/live-sync.browser.cjs
+```
+
+The browser suite uses Chrome or Chromium and injects a simulated Watch bridge before the companion calculator starts. Set `CHROME_BIN` to use a different Chrome or Chromium executable. The Swift tests cover setup reconciliation, message ordering, and remote input with the native register view open. The browser tests control when Watch frames and acknowledgements arrive, including delayed replies, rejected input, session resets, local register views, modifiers, history, and macro recording.
+
+On a paired iPhone and Watch, also check opening registers on either device while typing on the other, waking and relaunching either app, losing the connection with input in flight, disabling and re-enabling sync, and changing the same setting or different settings on the two devices while disconnected. These checks exercise WatchConnectivity and device lifecycle behavior that the simulated bridge cannot reproduce.

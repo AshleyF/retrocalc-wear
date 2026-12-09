@@ -220,3 +220,19 @@ test("Celsius and Fahrenheit recipes convert common landmarks exactly", () => {
     }
   }
 });
+
+test("synced macros preserve the calculation and survive undo and redo", () => {
+  const calc = new RPNCalculator();
+  press(calc, 11);
+  press(calc, 12);
+  const programs = Array.from({ length: 26 }, () => []);
+  programs[0] = [13];
+  calc.applySyncedPrograms(programs);
+  assert.equal(calc.model.x, 12);
+  assert.ok(calc.undo());
+  assert.equal(calc.model.x, 1);
+  assert.deepEqual(calc.model.programs[0], [13]);
+  assert.ok(calc.redo());
+  assert.equal(calc.model.x, 12);
+  assert.deepEqual(calc.model.programs[0], [13]);
+});

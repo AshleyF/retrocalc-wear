@@ -175,7 +175,7 @@ function editConversion(dialog, save, { nextCustomPair = 0, single = false, back
   }
 
   function units(category, list, from, previous = categories, path = []) {
-    const title = from ? `${from.short} → …` : "From";
+    const title = from ? `${from.short} ${single ? "→" : "↔"} …` : single ? "From" : "Left Unit";
     const back = () => units(category, list, from, previous, path);
     const choices = list.filter(([short, , , , group]) =>
       short !== from?.short && path.every((part, level) => group?.split(" / ")[level] === part));
@@ -196,7 +196,8 @@ function editConversion(dialog, save, { nextCustomPair = 0, single = false, back
       const unit = { short, name, scale, offset };
       button(category === "Currency" ? `${short} · ${name}` : name, () => {
         if (!from) units(category, list, unit, back);
-        else details({ category, from, to: unit }, back, true);
+        // Pair labels name the destination of each shift. The first pick goes on G.
+        else details({ category, from, to: unit, swapped: single ? undefined : true }, back, true);
       });
     }
   }

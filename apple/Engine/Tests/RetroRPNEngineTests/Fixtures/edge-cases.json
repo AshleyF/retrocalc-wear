@@ -154,5 +154,9 @@
   {"name": "four roll downs restore the stack", "code": 218, "x": 1, "y": 2, "z": 3, "t": 4, "after": [218, 218, 218], "result": 1, "resultY": 2, "resultZ": 3},
   {"name": "two swaps restore the stack", "code": 217, "x": 1, "y": 2, "after": [217], "result": 1, "resultY": 2},
   {"name": "over copies Y and pushes X", "code": 237, "x": 1, "y": 2, "z": 3, "result": 2, "resultY": 1, "resultZ": 2},
-  {"name": "last X returns the saved value and lifts", "code": 66, "x": 9, "y": 0, "lastX": 3, "result": 3, "resultY": 9}
+  {"name": "last X returns the saved value and lifts", "code": 66, "x": 9, "y": 0, "lastX": 3, "result": 3, "resultY": 9},
+  {"name": "remainder follows the dividend with a negative fractional divisor", "code": 168, "x": -2.5, "y": 6.75, "result": 1.75},
+  {"name": "remainder by zero signals an invalid result", "code": 168, "x": 0, "y": 7, "display": "NaN"},
+  {"name": "memory divide by zero preserves ST and the stack", "code": 172, "x": 0, "y": 7, "z": 9, "stored": 12, "result": 0, "resultY": 7, "resultZ": 9, "resultStored": 12},
+  {"name": "memory add and recall keep the original X in Y", "code": 169, "x": -3, "y": 7, "stored": 2, "after": [235], "result": -1, "resultY": -3, "resultStored": -1}
 ]

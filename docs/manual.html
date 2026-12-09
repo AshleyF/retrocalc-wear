@@ -35,6 +35,7 @@
       <a href="#statistics">Statistics</a>
       <a href="#tvm">Finance</a>
       <a href="#customize">Customize</a>
+      <a href="#watch-sync">Watch Sync</a>
     </nav>
 
     <section id="start">
@@ -160,6 +161,13 @@
       </details>
     </section>
 
+    <section id="watch-sync">
+      <h2>Sync your iPhone and Apple Watch</h2>
+      <p>Open RetroRPN on both devices. On iPhone, use the <strong>Watch Sync</strong> tab to check the connection or turn syncing off. Calculator entries, the active keypad, registers, keypad edits, settings, and macros sync when the devices can connect.</p>
+      <p>On iPhone, <strong>Play</strong> and <strong>Step</strong> in Practice enter keys on the shared calculator. The result stays on your stack when you leave Practice.</p>
+      <p>You can keep calculating when the Watch sleeps. If you made different changes on both devices, open <strong>Watch Sync</strong>, compare the values, and choose <strong>Keep Phone State</strong> or <strong>Keep Watch State</strong>. If the connection stalls, wake the Watch, open RetroRPN, and tap <strong>Retry Sync</strong> on iPhone.</p>
+    </section>
+
     <section id="customize">
       <h2>Customize</h2>
       <p>Hold the key you want to change. On a key with a hold shortcut, such as <kbd>ENTER</kbd>, keep holding after the shortcut appears. RetroRPN rolls back the shortcut and opens the editor.</p>
@@ -209,6 +217,8 @@
 
       <details id="function-library">
         <summary>Browse all assignable functions</summary>
+        <p><strong>REM</strong> divides Y by X using a quotient truncated toward zero and returns the remainder. A nonzero remainder has the sign of Y. <strong>MOD</strong> uses the sign of X.</p>
+        <p><strong>ST+</strong>, <strong>ST−</strong>, <strong>ST×</strong>, and <strong>ST÷</strong> apply X to the single ST register and leave the stack intact. ST÷ leaves ST unchanged when X is zero.</p>
         <div id="function-catalog" class="function-catalog"></div>
         <noscript><p>Enable JavaScript to view the function catalog.</p></noscript>
       </details>

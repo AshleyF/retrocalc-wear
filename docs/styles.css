@@ -1,3 +1,6 @@
+/* Keep rapid taps on calculator and practice surfaces from zooming the page. */
+html, #state, #problems { touch-action: manipulation; }
+
 :root {
   --bg: #121410;
   --ink: #e8e4da;
@@ -173,7 +176,7 @@ footer p {
   overflow: hidden;
 }
 
-.lcd[data-view="x"] {
+.lcd:is([data-view="x"], [data-view="watch-mirror"]) {
   touch-action: none;
   -webkit-touch-callout: none;
   user-select: none;
@@ -183,7 +186,7 @@ footer p {
   --display-rim-base: #6c7667;
   --display-rim-highlight: #929e89;
 }
-.lcd[data-view="x"]::after {
+.lcd:is([data-view="x"], [data-view="watch-mirror"])::after {
   content: "";
   position: absolute;
   inset: 0;
@@ -195,7 +198,7 @@ footer p {
   mask-composite: exclude;
 }
 
-.lcd[data-view="x"] img {
+.lcd:is([data-view="x"], [data-view="watch-mirror"]) img {
   -webkit-touch-callout: none;
   -webkit-user-drag: none;
   pointer-events: none;
@@ -210,7 +213,7 @@ footer p {
   filter: drop-shadow(0 0 calc(var(--digit-h) * .025) var(--contrast-glow));
 }
 
-.lcd.led-display[data-view="x"] {
+.lcd.led-display:is([data-view="x"], [data-view="watch-mirror"]) {
   --display-rim-base: #4a191d;
   --display-rim-highlight: #67282e;
 }
@@ -240,11 +243,6 @@ footer p {
   height: 100%;
   image-rendering: pixelated;
 }
-#state .storage-registers dd.censored {
-  color: transparent;
-  background: repeating-linear-gradient(90deg, #1e211c 0 7px, #6a3030 7px 13px, #dd7e49 13px 18px);
-}
-
 .cell {
   position: relative;
   width: var(--cell-w);
@@ -285,10 +283,10 @@ footer p {
 .lcd:not(.has-h) .h-annunciator { display: none; }
 .lcd.has-h .annunciators img { height: 20%; }
 
-.lcd[data-view="x"] .lcd-row,
+.lcd:is([data-view="x"], [data-view="watch-mirror"]) .lcd-row,
 .lcd[data-view^="stack-"] .lcd-row { gap: 0; }
-.lcd[data-view="x"] .annunciators,
-.lcd[data-view="x"] .annunciators img { width: 8px; }
+.lcd:is([data-view="x"], [data-view="watch-mirror"]) .annunciators,
+.lcd:is([data-view="x"], [data-view="watch-mirror"]) .annunciators img { width: 8px; }
 .lcd[data-view^="stack-"] .lcd-label { margin-inline-end: 1px; }
 .lcd-storage-rows .lcd-label { justify-content: center; }
 .lcd[data-view^="stack-"] .annunciators,
@@ -402,6 +400,8 @@ footer p {
   --cap-face-end: 64%;
   --cap-skirt-start: 80%;
   --cap-top-limit: calc(var(--cap-skirt-start) - .75px);
+  --key-rim-light: #3c3f3a;
+  --key-rim-highlight: #4e514c;
   background: linear-gradient(var(--cap-lip), var(--cap-face) var(--cap-lip-end),
     var(--cap-face) var(--cap-face-end), var(--cap-face) calc(var(--cap-skirt-start) - 2px),
     var(--cap-skirt) var(--cap-skirt-start), var(--cap-skirt));
@@ -420,15 +420,17 @@ footer p {
   border-radius: inherit;
   padding: .8px;
   pointer-events: none;
-  background: linear-gradient(rgba(0, 0, 0, .74),
-    rgba(0, 0, 0, .58) calc(var(--cap-top-limit) - 3.5px),
-    rgba(255, 255, 255, .17) calc(var(--cap-top-limit) + 3.5px),
-    rgba(255, 255, 255, .25));
+  background: linear-gradient(#0a0b09,
+    #10110f calc(var(--cap-top-limit) - 3.5px),
+    var(--key-rim-light) calc(var(--cap-top-limit) + 3.5px),
+    var(--key-rim-highlight));
   mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
   mask-composite: exclude;
 }
 
 .key.f {
+  --key-rim-light: #474137;
+  --key-rim-highlight: #575147;
   color: #0d0d0d;
   --cap-lip: var(--key-f-lip, #eea277);
   --cap-face: var(--key-f-face, #e17e49);
@@ -437,6 +439,8 @@ footer p {
 }
 
 .key.g {
+  --key-rim-light: #384142;
+  --key-rim-highlight: #485152;
   color: #0d0d0d;
   --cap-lip: var(--key-g-lip, #8cc4e6);
   --cap-face: var(--key-g-face, #4592d0);
@@ -706,28 +710,7 @@ kbd {
   flex-direction: column;
 }
 .state-card .macros { padding: 10px 14px 2px; }
-.storage-registers {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 12px;
-  margin: 0;
-  padding: 8px 14px;
-  font-variant-numeric: tabular-nums;
-}
-.storage-registers > div {
-  display: grid;
-  grid-template-columns: 1em minmax(0, 1fr);
-  align-items: baseline;
-  gap: 4px;
-  padding: 4px 0;
-  border-bottom: 1px solid var(--line);
-}
-.storage-registers dt { color: var(--muted); text-align: center; }
-.storage-registers dd {
-  margin: 0;
-  text-align: right;
-  overflow-wrap: anywhere;
-}
+.state-card .lcd-storage-controls { color: var(--muted); flex: 0 0 24px; }
 
 .stack-readout {
   background: #10120f;

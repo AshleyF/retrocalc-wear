@@ -31,7 +31,7 @@ public final class RPNCalculator: ObservableObject {
     public static let assignableFunctionKeys = 110...114
     public static let emptyAssignmentKey = 115
     private static let tvmKeys = 130...142
-    private static let additionalFunctionKeys = 143...167
+    private static let additionalFunctionKeys = 143...172
     public static let customConversionBase = 1000
 
     public struct Conversion: Codable, Equatable {
@@ -48,7 +48,7 @@ public final class RPNCalculator: ObservableObject {
         }
     }
 
-    public func pressConversion(_ conversion: Conversion) {
+    public func pressConversion(_ conversion: Conversion, preservingStackView: Bool = false) {
         guard !state.awaitingFixDigit, !state.awaitingNumberedRegister, conversion.scale.isFinite, conversion.offset.isFinite else { return }
         let index: Int
         if let existing = state.customConversions.firstIndex(of: conversion) {
@@ -58,7 +58,7 @@ public final class RPNCalculator: ObservableObject {
             state.customConversions.append(conversion)
         }
         let code = Self.customConversionBase + index
-        press(row: code / 5, column: code % 5)
+        press(row: code / 5, column: code % 5, preservingStackView: preservingStackView)
     }
     public static let inverseHyperbolicKeys = 58...60
     public static let percentChangeKey = 67
@@ -223,6 +223,12 @@ public final class RPNCalculator: ObservableObject {
     @Published public private(set) var model: Model
     /// Replaces `Math.random` so tests can pin the value.
     public var randomSource: () -> Double = { Double.random(in: 0..<1) }
+    private var suppliedRandom: [Double] = []
+
+    private func nextRandom() -> Double {
+        if !suppliedRandom.isEmpty { return suppliedRandom.removeFirst() }
+        return randomSource()
+    }
 
     private var state: Model
     private var suppressPublish = false
@@ -255,6 +261,7 @@ public final class RPNCalculator: ObservableObject {
     private var holdCheckpoint: HoldCheckpoint?
     public var hasHoldCheckpoint: Bool { holdCheckpoint != nil }
     private var repeatGeneration = 0
+    private var repeatingProgram = false
 
     public init() {
         let initial = Model()
@@ -262,10 +269,10 @@ public final class RPNCalculator: ObservableObject {
         state = initial
     }
 
-    public func press(row: Int, column: Int) {
+    public func press(row: Int, column: Int, preservingStackView: Bool = false) {
         finishExponentPreview()
         if row >= 0 { cancelRepeat() }
-        applyKey(row: row, column: column)
+        applyKey(row: row, column: column, preservingStackView: preservingStackView)
     }
 
     public func pushStopwatchResult(_ seconds: Double) {
@@ -324,14 +331,14 @@ public final class RPNCalculator: ObservableObject {
         }
     }
 
-    private func applyKey(row: Int, column: Int, tracksHistory: Bool = true) {
+    private func applyKey(row: Int, column: Int, tracksHistory: Bool = true, preservingStackView: Bool = false) {
         let publish = !suppressPublish
         // Opening the stack is not a key. A running macro keeps going so the
         // stack can be watched. A real key, even one that only closes the
         // stack, still stops it.
         // A display tap opens the stack even while a macro is mid-play.
         // Keys of that macro must still run, so only a real key closes it.
-        let stackGesture = row < 0 || (playDepth == 0 && state.fullscreen && row >= 0)
+        let stackGesture = row < 0 || (!preservingStackView && playDepth == 0 && state.fullscreen)
         let requested = column + row * 5
         if state.awaitingFixDigit && !stackGesture && Self.fixChoiceLabel(for: requested) == nil { return }
         if state.awaitingNumberedRegister && !stackGesture && Self.registerChoiceLabel(for: requested) == nil { return }
@@ -470,6 +477,7 @@ public final class RPNCalculator: ObservableObject {
     }
 
     private func cancelRepeat() {
+        repeatingProgram = false
         repeatGeneration += 1
         while let frame = playFrames.popLast() {
             if frame.insertingPrevious {
@@ -480,6 +488,9 @@ public final class RPNCalculator: ObservableObject {
         }
         suspendPlayback = false
     }
+
+    public var undoPreview: Model? { past.last }
+    public var redoPreview: Model? { future.last }
 
     /// One user keystroke back. Playing a program is a single step.
     /// The stack view stays as the user currently has it.
@@ -536,6 +547,15 @@ public final class RPNCalculator: ObservableObject {
         restore(Model())
     }
 
+    public var isExecutingProgram: Bool { playDepth > 0 || repeatingProgram }
+
+    public func applySyncedPrograms(_ programs: [[Int]]) {
+        state.programs = programs
+        for index in past.indices { past[index].programs = programs }
+        for index in future.indices { future[index].programs = programs }
+        model.programs = programs
+    }
+
     public func restore(_ snapshot: Model) {
         holdCheckpoint = nil
         exponentPreview = nil
@@ -551,7 +571,47 @@ public final class RPNCalculator: ObservableObject {
         model = state
     }
 
+    /// Applies a reconciled calculation as one undoable operation.
+    /// The active recording travels with the chosen calculation. Completed
+    /// programs in the other slots stay where setup sync put them.
+    public func applySyncedCalculation(_ snapshot: Model) {
+        finishExponentPreview()
+        cancelRepeat()
+        let before = state
+        state = snapshot
+        state.fullscreen = before.fullscreen
+        var programs = before.programs
+        if before.recMode, programs.indices.contains(before.progNum) {
+            programs[before.progNum] = previousRecording
+        }
+        if snapshot.recMode, snapshot.programs.indices.contains(snapshot.progNum) {
+            while programs.count <= snapshot.progNum { programs.append([]) }
+            previousRecording = programs[snapshot.progNum]
+            programs[snapshot.progNum] = snapshot.programs[snapshot.progNum]
+            state.progNum = snapshot.progNum
+            state.recMode = true
+        } else {
+            state.recMode = false
+            state.progNum = before.progNum
+        }
+        state.programs = programs
+        recordHistory(from: before, code: -1)
+        model = state
+    }
+
+    /// Uses the phone's draws for one key, then restores the previous source.
+    public func supplyRandom(_ draws: [Double], during operation: () -> Void) {
+        let saved = suppliedRandom
+        suppliedRandom = draws
+        defer { suppliedRandom = saved }
+        operation()
+    }
+
     public func readout(for register: Int) -> LCDReadout {
+        readout(for: register, model: model)
+    }
+
+    public func readout(for register: Int, model: Model) -> LCDReadout {
         let value: Double
         switch register {
         case 1: value = model.y
@@ -564,7 +624,7 @@ public final class RPNCalculator: ObservableObject {
             }
             value = model.x
         }
-        if (1...4).contains(register) { return registerReadout(value) }
+        if (1...4).contains(register) { return registerReadout(value, model: model) }
         if let fixed = DoubleFormat.fixedValue(value, decimals: model.fixedDecimals) {
             return LCDRenderer.render(value: value, text: fixed, allowScientificFallback: false)
         }
@@ -572,6 +632,10 @@ public final class RPNCalculator: ObservableObject {
     }
 
     public func registerReadout(_ value: Double) -> LCDReadout {
+        registerReadout(value, model: model)
+    }
+
+    private func registerReadout(_ value: Double, model: Model) -> LCDReadout {
         let fixed = DoubleFormat.fixedValue(value, decimals: model.fixedDecimals)
         return LCDRenderer.render(value: value, text: fixed ?? DoubleFormat.displayValue(value),
                                   allowScientificFallback: fixed == nil)
@@ -816,6 +880,12 @@ public final class RPNCalculator: ObservableObject {
                   count > 0, count <= FinancialMath.cashFlowLimit - state.cashFlows.count else { unOp(.nan); return }
             state.cashFlows.append(contentsOf: repeatElement(y, count: count))
             binOp(y)
+        case 168: binOp(y.truncatingRemainder(dividingBy: x))
+        case 169: state.stored += x
+        case 170: state.stored -= x
+        case 171: state.stored *= x
+        case 172:
+            if x != 0 { state.stored /= x }
         default: break
         }
     }
@@ -1037,7 +1107,7 @@ public final class RPNCalculator: ObservableObject {
             if state.recMode { stopRecording() }
             else { state.gMode = true }
         case 10:
-            constant(randomSource())
+            constant(nextRandom())
         case 11:
             unOp(sin(trigInput))
         case 12:
@@ -1194,6 +1264,7 @@ public final class RPNCalculator: ObservableObject {
             }
             return
         }
+        repeatingProgram = true
         let generation = repeatGeneration
         if playDepth > 0 { suspendPlayback = true }
         scheduleRepeat { [weak self] in
@@ -1204,6 +1275,7 @@ public final class RPNCalculator: ObservableObject {
     private func stepRepeat(_ program: Int, remaining: Int?, generation: Int) {
         guard generation == repeatGeneration else { return }
         guard remaining != 0 else {
+            repeatingProgram = false
             resumePlayback()
             return
         }
