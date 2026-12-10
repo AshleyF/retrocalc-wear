@@ -131,6 +131,31 @@ test("iPhone calculator with delayed and interrupted Watch updates", { timeout: 
     }
   `);
 
+  await check("Enter shows only its assigned H legend in the CLR position", `
+    const page = keypadPages.find(page => page.mode === "Advanced");
+    const id = assignmentKey(page.mode, 14);
+    const previous = keyAssignments[id];
+    const factory = defaultAssignments(page.mode, 14);
+    const legend = () => page.buttons[14].querySelector(".enter-clear");
+    try {
+      keyAssignments[id] = {G:factory.G, F:factory.F};
+      updateAssignmentLegends();
+      expect(legend().hidden, "Clearing H left a CLR label");
+      keyAssignments[id].H = 41;
+      updateAssignmentLegends();
+      expect(!legend().hidden && legend().textContent === functionLegend(41), "Custom H missed the CLR position");
+      expect(!page.element.querySelector('.advanced-legend[data-key-code="14"] .number-page-h'),
+        "Custom H also appeared above Enter");
+      delete keyAssignments[id];
+      updateAssignmentLegends();
+      expect(!legend().hidden && legend().textContent === "CLR", "Restoring the key did not restore CLR");
+    } finally {
+      if (previous) keyAssignments[id] = previous;
+      else delete keyAssignments[id];
+      rebuildKeypadPage(page);
+    }
+  `);
+
   await check("rapid digits survive partial, coalesced and correcting acknowledgements", `
     const one = tap(11);
     tap(12);
@@ -165,15 +190,16 @@ test("iPhone calculator with delayed and interrupted Watch updates", { timeout: 
 
   await check("a delayed Watch frame cannot pull the iPhone back to its old keypad", `
     await frame({}, 0, {watchRevision:3});
+    const lastInput = () => syncMessages.findLast(message => message._pendingKeys !== undefined);
     selectKeypadPage("Classic", null, false, true);
-    const swipe = Number(syncMessages.at(-1)._inputSequence);
-    expect(JSON.parse(syncMessages.at(-1)._pendingKeys)[0].watchRevision === 3, "Swipe did not record its Watch revision");
+    const swipe = Number(lastInput()._inputSequence);
+    expect(JSON.parse(lastInput()._pendingKeys)[0].watchRevision === 3, "Swipe did not record its Watch revision");
     await frame({}, 0, {watchRevision:3});
     expect(keypadMode === "Classic", "An old Watch frame undid the swipe");
     tap(11);
-    expect(JSON.parse(syncMessages.at(-1)._pendingKeys).length === 1, "Key reached Watch before the keypad change was confirmed");
+    expect(JSON.parse(lastInput()._pendingKeys).length === 1, "Key reached Watch before the keypad change was confirmed");
     await frame({}, swipe, {keypad:"Classic", watchRevision:3});
-    const pending = JSON.parse(syncMessages.at(-1)._pendingKeys);
+    const pending = JSON.parse(lastInput()._pendingKeys);
     expect(pending.length === 1 && pending[0].code === 11, "Held-back key was not sent after the swipe");
     expect(display() === "1", "Swipe confirmation erased the next digit");
   `);

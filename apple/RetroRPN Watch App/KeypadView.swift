@@ -570,7 +570,7 @@ struct KeypadView: View, Equatable {
                         let custom = assignments[KeypadDefinitions.key(page, spec.code)]
                         let upper = custom ?? KeypadDefinitions.defaults(page, spec.code)
                         let upperSlot = spec.role == .h ? "F" : "H"
-                        let main = spec.code == 14 && custom == nil ? nil : upper[upperSlot]
+                        let main = spec.code == 14 ? nil : upper[upperSlot]
                         let inverse = (41...43).contains(upper["H"] ?? 0) && upper["GH"] == (upper["H"] ?? 0) + 17
                         let percent = upper["H"] == 65 && upper["GH"] == 67
                         if grid.advanced, !(active && showsShiftFaces), main != nil || upper["GH"] != nil {
@@ -720,7 +720,7 @@ struct KeypadView: View, Equatable {
                                                  slot: slot, keypadUnits: units, xOnTop: xOnTop)
             return command == 215 || command == 235 ? "·" + label : label
         }
-        shown.hLabel = caption("H")
+        shown.hLabel = spec.code == 14 ? "" : caption("H")
         shown.ghLabel = caption("GH")
         shown.ghBeforeH = percent
         return shown
@@ -796,6 +796,9 @@ struct KeypadView: View, Equatable {
         let current = assignments[KeypadDefinitions.key(page, spec.code)] ?? KeypadDefinitions.editorDefaults(page, spec.code)
         let hold = KeypadDefinitions.holdCommand(spec.code, shift: nil, assignments: current)
         let holdLegend = canEdit(spec.code) ? KeypadDefinitions.legend(hold, conversions: conversions, keypadUnits: keypadUnits) : ""
+        let enterHLegend = spec.code == 14 && pageConfig(page).hasH
+            ? KeypadDefinitions.legend(current["H"], conversions: conversions, assignments: current,
+                                       slot: "H", keypadUnits: keypadUnits, xOnTop: xOnTop) : ""
         let screenFrame = frame.offsetBy(dx: origin.x, dy: origin.y)
         let clearance = spec.legendAnchor == .center ? nil : ScreenCornerClearance(screen: screenSize, key: screenFrame)
         let appearance = PressableKey(press: press, code: spec.code, activePage: active, flashed: flashedCode == spec.code) {
@@ -803,7 +806,7 @@ struct KeypadView: View, Equatable {
                     deeperFront: !pageConfig(page).hasH,
                     conversionLegend: page == .conversions && Keypad.conversions.contains { $0.code == spec.code },
                     financialLegend: page == .financial, holdLegend: holdLegend,
-                    customEnterTap: spec.code == 14 && current["Tap"] != nil,
+                    customEnterTap: spec.code == 14 && current["Tap"] != nil, enterHLegend: enterHLegend,
                     shiftFace: shifted, clearance: clearance, size: frame.size)
                 .equatable()
         }
@@ -1274,6 +1277,7 @@ private struct CalcKey: View, Equatable {
     var financialLegend = false
     var holdLegend = ""
     var customEnterTap = false
+    var enterHLegend = ""
     var shiftFace: ShiftFace?
     var clearance: ScreenCornerClearance?
     let size: CGSize
@@ -1282,7 +1286,7 @@ private struct CalcKey: View, Equatable {
         lhs.spec == rhs.spec && lhs.compactEnter == rhs.compactEnter && lhs.upperLegendSize == rhs.upperLegendSize
             && lhs.rowHeight == rhs.rowHeight && lhs.deeperFront == rhs.deeperFront && lhs.conversionLegend == rhs.conversionLegend
             && lhs.financialLegend == rhs.financialLegend && lhs.holdLegend == rhs.holdLegend
-            && lhs.customEnterTap == rhs.customEnterTap && lhs.shiftFace == rhs.shiftFace
+            && lhs.customEnterTap == rhs.customEnterTap && lhs.enterHLegend == rhs.enterHLegend && lhs.shiftFace == rhs.shiftFace
             && lhs.clearance == rhs.clearance && lhs.size == rhs.size
     }
 
@@ -1423,13 +1427,21 @@ private struct CalcKey: View, Equatable {
                     }
                 }
                 Spacer(minLength: 0)
-                if compactEnter && !spec.customized {
-                    Text("CLR")
-                        .font(.system(size: upperLegendSize, weight: .semibold, design: .rounded))
+                if !enterHLegend.isEmpty {
+                    Group {
+                        if enterHLegend == "CLR" {
+                            Text("CLR")
+                                .font(.system(size: upperLegendSize, weight: .semibold, design: .rounded))
+                        } else {
+                            legendText(enterHLegend, size: upperLegendSize, weight: .semibold)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.45)
+                        }
+                    }
                         .foregroundStyle(palette.hLabel)
                         .frame(maxWidth: .infinity, alignment: spec.legendAnchor == .leading ? .leading : .trailing)
                         .padding(.horizontal, width * 0.085)
-                        .padding(.bottom, 1.6)
+                        .padding(.bottom, 4)
                         .accessibilityHidden(true)
                 }
                 legend

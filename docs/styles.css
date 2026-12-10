@@ -1135,17 +1135,20 @@ button.display-close {
   text-align: center;
 }
 .enter-clear { display: none; }
-.keypad.advanced .enter-clear {
+.keypad .enter-clear:not([hidden]) {
   display: block;
   align-self: flex-start;
   margin-inline: 8%;
-  margin-bottom: 1.6px;
+  margin-bottom: 4px;
   color: var(--key-h-label, #d3d3d3);
   font-size: var(--upper-legend-size);
   font-weight: 650;
   line-height: 1;
+  white-space: nowrap;
+  transform: scaleX(var(--tap-label-scale, 1));
+  transform-origin: left;
 }
-.keypad.advanced.left-handed .enter-clear { align-self: flex-end; }
+.keypad.left-handed .enter-clear { align-self: flex-end; transform-origin: right; }
 .keypad.advanced .enter-exponent, .key.custom-enter-tap .enter-exponent {
   position: static;
   left: auto;

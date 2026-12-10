@@ -709,7 +709,7 @@ function appendFaceHLegends(legend, mode, code, assignments, pageUnits) {
   const inverse = [41, 42, 43].includes(assignments.H) && assignments.GH === assignments.H + 17;
   const percent = assignments.H === 65 && assignments.GH === 67;
   for (const slot of percent ? ["GH", "H"] : ["H", "GH"]) {
-    if (slot === "GH" && !config.G) continue;
+    if (slot === "GH" ? !config.G : numeric === 14) continue;
     const command = assignments[slot];
     if (command == null) continue;
     const label = functionLegend(command, assignments, {}, slot, pageUnits);
@@ -780,7 +780,7 @@ function addKey(page, spec) {
     compactWord.setAttribute("aria-hidden", "true");
     const clearLegend = document.createElement("span");
     clearLegend.className = "enter-clear";
-    clearLegend.textContent = "CLR";
+    clearLegend.hidden = true;
     clearLegend.setAttribute("aria-hidden", "true");
     inner.append(word, compactWord, exponentLegend, clearLegend);
   } else {
@@ -961,6 +961,13 @@ function updateAssignmentLegends() {
     for (const [code, key] of Object.entries(page.buttons)) {
       const custom = keyAssignments[assignmentKey(page.mode, code)];
       const config = pageConfig(page.mode);
+      const enterH = key.querySelector(".enter-clear");
+      if (enterH) {
+        const current = custom ?? defaultAssignments(page.mode, Number(code));
+        const label = config.H ? functionLegend(current.H, current, {}, "H", pageUnits) : "";
+        setKeyLegend(enterH, label);
+        enterH.hidden = !label;
+      }
       const holdLegend = key.querySelector(".plain-hold-legend, .enter-exponent");
       if (holdLegend && custom) {
         holdLegend.textContent = functionLegend(assignedHold(Number(code), null, custom), undefined, {}, undefined, pageUnits);
@@ -1052,7 +1059,7 @@ function updateAssignmentLegends() {
         const percent = custom.H === 65 && custom.GH === 67;
         band.classList.toggle("split-upper-legend", !!custom.H && !!custom.GH && !inverse && !percent);
         for (const slot of percent ? ["GH", "H"] : ["H", "GH"]) {
-          if (slot === "GH" && !config.G) continue;
+          if (slot === "GH" ? !config.G : Number(code) === 14) continue;
           const command = Number(code) === H_KEY && slot === "H" ? (config.F ? custom.F : null) : custom[slot];
           const label = functionLegend(command, custom, {}, Number(code) === H_KEY ? "F" : slot, pageUnits);
           if (!label) continue;
@@ -1063,7 +1070,6 @@ function updateAssignmentLegends() {
           setKeyLegend(tag, [215, 235].includes(command) ? "·" + text : text);
           band.append(tag);
         }
-        if (Number(code) === 14) key.querySelector(".enter-clear").hidden = true;
       }
       key.setAttribute("aria-label", `${key.querySelector(".title")?.textContent ?? "Enter"}, hold to edit shifted functions`);
     }
@@ -2637,12 +2643,16 @@ function fitKeyFaces(root) {
     const content = face.firstElementChild;
     return [content, Math.min(1, face.clientWidth / Math.max(1, content.offsetWidth))];
   });
-  const tapWidths = [...root.querySelectorAll(".custom-tap-label, .plain-hold-legend, .enter-exponent:not([hidden])")].map(label => {
+  const tapWidths = [...root.querySelectorAll(".custom-tap-label, .plain-hold-legend, .enter-exponent:not([hidden]), .enter-clear:not([hidden])")].map(label => {
     const key = label.closest(".key");
     let available = key.clientWidth * (key.classList.contains("has-plain-hold") ? 0.70 : 0.90);
     if (label.classList.contains("enter-exponent")) {
       const horizontal = key.classList.contains("custom-enter-tap") || key.closest(".keypad.advanced");
       available = horizontal ? key.clientWidth * 0.9 : key.clientHeight * 0.62;
+    }
+    if (label.classList.contains("enter-clear")) {
+      if (label.textContent === "CLR") return [label, 1];
+      available = key.clientWidth * 0.82;
     }
     if (label.classList.contains("plain-hold-legend")) available = key.clientHeight * 0.48;
     return [label, Math.min(1, available / Math.max(1, label.offsetWidth))];
